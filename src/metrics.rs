@@ -44,12 +44,14 @@ pub async fn run_ram_task(state: Arc<AppState>, instance_id: String, pid: u32) {
             if let Some(inst) = instances.get_mut(&instance_id) {
                 inst.ram_mb = Some(ram_mb);
                 inst.cpu_pct = cpu_pct;
+                let heap_max_mb = inst.config.server.max_ram_mb();
                 let ram_alert = if let Some(a) = &inst.config.alerts {
-                    if a.enabled && a.max_ram_mb > 0 {
-                        let pct = ram_mb * 100 / a.max_ram_mb;
+                    let max_ram_mb = alert_max_ram_mb(a.max_ram_mb, heap_max_mb);
+                    if a.enabled && max_ram_mb > 0 {
+                        let pct = ram_mb * 100 / max_ram_mb;
                         if pct >= a.ram_pct_max as u64 && !inst.high_ram_alerted {
                             inst.high_ram_alerted = true;
-                            Some(format!("RAM at {}% ({}/{} MB)", pct, ram_mb, a.max_ram_mb))
+                            Some(format!("RAM at {}% ({}/{} MB)", pct, ram_mb, max_ram_mb))
                         } else {
                             if pct < a.ram_pct_max as u64 { inst.high_ram_alerted = false; }
                             None
@@ -118,6 +120,11 @@ fn read_proc_cpu(pid: u32) -> Option<(u64, u64)> {
         .sum();
 
     Some((proc_ticks, total))
+}
+
+/// The alert's explicit max RAM wins; 0 means "use the server's -Xmx", if it has one.
+fn alert_max_ram_mb(configured_mb: u64, heap_max_mb: Option<u64>) -> u64 {
+    if configured_mb > 0 { configured_mb } else { heap_max_mb.unwrap_or(0) }
 }
 
 fn read_proc_ram(pid: u32) -> Option<u64> {
@@ -220,7 +227,14 @@ fn parse_overall_tps(line: &str) -> Option<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_tps;
+    use super::{alert_max_ram_mb, parse_tps};
+
+    #[test]
+    fn alert_max_ram_falls_back_to_heap_max() {
+        assert_eq!(alert_max_ram_mb(4096, Some(8192)), 4096);
+        assert_eq!(alert_max_ram_mb(0, Some(8192)), 8192);
+        assert_eq!(alert_max_ram_mb(0, None), 0);
+    }
 
     #[test]
     fn parses_forge_overall() {

@@ -1151,31 +1151,57 @@ pub async fn get_java_installs() -> impl IntoResponse {
 #[derive(Deserialize)]
 pub struct JavaConfigRequest {
     pub java_path: Option<String>,
+    /// Maximum heap (`-Xmx`); `None` leaves it to Java's default
+    #[serde(default)]
+    pub max_ram_mb: Option<u64>,
+}
+
+/// Smaller heaps can't run a modern Minecraft server; most likely a GB/MB mix-up.
+const MIN_MAX_RAM_MB: u64 = 512;
+
+#[derive(Serialize)]
+pub struct JavaConfigResponse {
+    /// Set when the server's own files override the saved setting
+    pub warning: Option<String>,
 }
 
 pub async fn set_java_config(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     Json(req): Json<JavaConfigRequest>,
-) -> ApiResult<StatusCode> {
-    let instance_dir = {
-        let instances = state.instances.read().await;
-        instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?
-            .instance_dir.clone()
+) -> ApiResult<Json<JavaConfigResponse>> {
+    if req.max_ram_mb.is_some_and(|mb| mb < MIN_MAX_RAM_MB) {
+        return Err(err(StatusCode::BAD_REQUEST, format!("Max RAM must be at least {} MB", MIN_MAX_RAM_MB)));
+    }
+
+    let server_path = {
+        let mut instances = state.instances.write().await;
+        let inst = instances
+            .get_mut(&id)
+            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
+        inst.config.server.java_path = req.java_path.filter(|s| !s.trim().is_empty());
+        inst.config.server.set_max_ram_mb(req.max_ram_mb);
+        let toml_str = toml::to_string_pretty(&inst.config)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        std::fs::write(inst.instance_dir.join("msm.toml"), toml_str)
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Saving msm.toml failed: {}", e)))?;
+        inst.config.server.path.clone()
     };
 
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.get_mut(&id) {
-            inst.config.server.java_path = req.java_path.filter(|s| !s.trim().is_empty());
-            if let Ok(toml_str) = toml::to_string_pretty(&inst.config) {
-                let _ = std::fs::write(instance_dir.join("msm.toml"), toml_str);
-            }
-        }
-    }
-    Ok(StatusCode::NO_CONTENT)
+    let warning = match req.max_ram_mb {
+        Some(_) => jvm_args_override_warning(&server_path).await,
+        None => None,
+    };
+    Ok(Json(JavaConfigResponse { warning }))
+}
+
+async fn jvm_args_override_warning(server_path: &std::path::Path) -> Option<String> {
+    let contents = tokio::fs::read_to_string(server_path.join("user_jvm_args.txt")).await.ok()?;
+    crate::config::jvm_args_file_sets_max_ram(&contents).then(|| {
+        "user_jvm_args.txt in the server folder sets -Xmx, which overrides this setting. \
+         Comment out that line for Max RAM to take effect."
+            .to_string()
+    })
 }
 
 // ── FTB ───────────────────────────────────────────────────────────────────────

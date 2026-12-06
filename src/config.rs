@@ -142,6 +142,48 @@ mod tests {
         move |name| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
     }
 
+    fn server(java_opts: Option<&str>) -> ServerConfig {
+        ServerConfig { path: PathBuf::from("/srv"), java_opts: java_opts.map(String::from), java_path: None }
+    }
+
+    #[test]
+    fn parses_max_ram_units() {
+        assert_eq!(server(Some("-Xmx8G")).max_ram_mb(), Some(8192));
+        assert_eq!(server(Some("-Xms1g -Xmx6144m")).max_ram_mb(), Some(6144));
+        assert_eq!(server(Some("-Xmx2097152k")).max_ram_mb(), Some(2048));
+        assert_eq!(server(Some("-Xmx1073741824")).max_ram_mb(), Some(1024));
+        assert_eq!(server(Some("-Xmx4G -Xmx6G")).max_ram_mb(), Some(6144), "last wins");
+        assert_eq!(server(Some("-Xms2G")).max_ram_mb(), None);
+        assert_eq!(server(Some("-Xmxfoo")).max_ram_mb(), None);
+        assert_eq!(server(None).max_ram_mb(), None);
+    }
+
+    #[test]
+    fn set_max_ram_keeps_other_flags() {
+        let mut s = server(Some("-Xms2G -Xmx4G -XX:+UseG1GC"));
+        s.set_max_ram_mb(Some(8192));
+        assert_eq!(s.java_opts.as_deref(), Some("-Xms2G -XX:+UseG1GC -Xmx8G"));
+        s.set_max_ram_mb(Some(6000));
+        assert_eq!(s.java_opts.as_deref(), Some("-Xms2G -XX:+UseG1GC -Xmx6000M"));
+        s.set_max_ram_mb(None);
+        assert_eq!(s.java_opts.as_deref(), Some("-Xms2G -XX:+UseG1GC"));
+
+        let mut only = server(Some("-Xmx4G"));
+        only.set_max_ram_mb(None);
+        assert_eq!(only.java_opts, None);
+        let mut empty = server(None);
+        empty.set_max_ram_mb(Some(4096));
+        assert_eq!(empty.java_opts.as_deref(), Some("-Xmx4G"));
+    }
+
+    #[test]
+    fn detects_active_xmx_in_jvm_args_file() {
+        let neoforge_default = "# Xmx and Xms set the maximum and minimum RAM usage, respectively.\n# -Xmx4G\n";
+        assert!(!jvm_args_file_sets_max_ram(neoforge_default));
+        assert!(jvm_args_file_sets_max_ram("# comment\n-Xms1G -Xmx4G\n"));
+        assert!(jvm_args_file_sets_max_ram("  -Xmx4G\n"));
+    }
+
     #[test]
     fn env_overrides_file() {
         let mut cfg: GlobalConfig = toml::from_str("[web]\nport = 7331\npassword = \"from-file\"\n").unwrap();
@@ -271,6 +313,77 @@ pub struct ServerConfig {
     pub java_opts: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub java_path: Option<String>,
+}
+
+const XMX_FLAG: &str = "-Xmx";
+const BYTES_PER_MB: u64 = 1024 * 1024;
+
+impl ServerConfig {
+    /// Maximum heap set by `-Xmx` in `java_opts`, in MB.
+    pub fn max_ram_mb(&self) -> Option<u64> {
+        self.java_opts.as_deref().and_then(parse_max_ram_mb)
+    }
+
+    /// Replaces any `-Xmx` in `java_opts` with `max_ram_mb`, keeping the other flags.
+    /// `None` removes the flag so Java's default applies.
+    pub fn set_max_ram_mb(&mut self, max_ram_mb: Option<u64>) {
+        let mut flags: Vec<String> = self
+            .java_opts
+            .as_deref()
+            .unwrap_or("")
+            .split_whitespace()
+            .filter(|f| !f.starts_with(XMX_FLAG))
+            .map(str::to_string)
+            .collect();
+        if let Some(mb) = max_ram_mb {
+            flags.push(format_xmx(mb));
+        }
+        self.java_opts = if flags.is_empty() { None } else { Some(flags.join(" ")) };
+    }
+}
+
+/// The JVM uses the last `-Xmx` it sees, so this does too.
+fn parse_max_ram_mb(java_opts: &str) -> Option<u64> {
+    java_opts
+        .split_whitespace()
+        .filter_map(|f| f.strip_prefix(XMX_FLAG))
+        .filter_map(parse_jvm_size_mb)
+        .last()
+}
+
+/// JVM size syntax: a number with an optional k/m/g/t suffix; no suffix means bytes.
+fn parse_jvm_size_mb(size: &str) -> Option<u64> {
+    let (digits, unit) = match size.char_indices().last()? {
+        (i, c) if c.is_ascii_alphabetic() => (&size[..i], c.to_ascii_lowercase()),
+        _ => (size, 'b'),
+    };
+    let n: u64 = digits.parse().ok()?;
+    match unit {
+        'b' => Some(n / BYTES_PER_MB),
+        'k' => Some(n / 1024),
+        'm' => Some(n),
+        'g' => n.checked_mul(1024),
+        't' => n.checked_mul(1024 * 1024),
+        _ => None,
+    }
+}
+
+fn format_xmx(mb: u64) -> String {
+    if mb % 1024 == 0 {
+        format!("{}{}G", XMX_FLAG, mb / 1024)
+    } else {
+        format!("{}{}M", XMX_FLAG, mb)
+    }
+}
+
+/// Whether a Forge/NeoForge `user_jvm_args.txt` sets `-Xmx` on an uncommented line.
+/// run.sh passes that file on the command line, which overrides `JAVA_TOOL_OPTIONS`.
+pub fn jvm_args_file_sets_max_ram(contents: &str) -> bool {
+    contents
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .any(|l| l.split_whitespace().any(|f| f.starts_with(XMX_FLAG)))
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

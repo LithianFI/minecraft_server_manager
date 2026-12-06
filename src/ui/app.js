@@ -3054,6 +3054,9 @@ async function loadJavaConfig(id) {
   const noteEl = document.getElementById('java-required-note')
   if (noteEl) noteEl.textContent = `Required: Java ${reqJava}`
 
+  const ramEl = document.getElementById('cfg-max-ram')
+  if (ramEl) ramEl.value = inst?.max_ram_mb ? +(inst.max_ram_mb / 1024).toFixed(2) : ''
+
   const select = document.getElementById('cfg-java-select')
   if (!select) return
 
@@ -3113,12 +3116,16 @@ async function saveJavaConfig() {
     javaPath = null
   }
 
+  const ramGb = parseFloat(document.getElementById('cfg-max-ram').value)
+  const maxRamMb = ramGb > 0 ? Math.round(ramGb * 1024) : null
+
   try {
-    await api('POST', `/api/instances/${detailId}/java-config`, { java_path: javaPath })
+    const res = await api('POST', `/api/instances/${detailId}/java-config`, { java_path: javaPath, max_ram_mb: maxRamMb })
     // Update local cache so the hint stays correct without a full reload
     const inst = instances.get(detailId)
-    if (inst) inst.java_path = javaPath
-    showSettingsMsg('java-cfg-msg', 'Java settings saved.', 'success')
+    if (inst) { inst.java_path = javaPath; inst.max_ram_mb = maxRamMb }
+    if (res?.warning) showSettingsMsg('java-cfg-msg', `Saved, but ${res.warning}`, 'error')
+    else showSettingsMsg('java-cfg-msg', 'Java settings saved.', 'success')
   } catch (e) {
     showSettingsMsg('java-cfg-msg', e.message, 'error')
   }
