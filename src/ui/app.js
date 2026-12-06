@@ -2457,6 +2457,8 @@ async function searchFtbPacks() {
   }
 }
 
+const FTB_INSTALLABLE_VERSION_TYPES = ['release', 'beta', 'alpha']
+
 function selectFtbPack(index) {
   ftbSelectedPack = ftbResults[index]
 
@@ -2467,7 +2469,8 @@ function selectFtbPack(index) {
 
   // Populate version dropdown
   const versions = (ftbSelectedPack.versions || [])
-    .filter(v => v.type === 'Release' || v.type === 'Beta' || v.type === 'Alpha')
+    // FTB API sends lowercase types ("release"); older responses were capitalised
+    .filter(v => FTB_INSTALLABLE_VERSION_TYPES.includes(String(v.type || '').toLowerCase()))
     .sort((a, b) => (b.updated || 0) - (a.updated || 0))
 
   const select = document.getElementById('ftb-version')
