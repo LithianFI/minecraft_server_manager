@@ -5,6 +5,9 @@ use serde::Deserialize;
 
 use crate::state::{AppState, InstanceStatus, WsEvent};
 
+/// FTB moved off api.modpacks.ch; newer packs (e.g. FTB Evolution 2) only exist here.
+pub const FTB_API_BASE: &str = "https://api.feed-the-beast.com/v1/modpacks/public";
+
 // ── FTB API types ──────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -64,8 +67,8 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
 
     let version: FtbVersionDetails = state.http_client
         .get(format!(
-            "https://api.modpacks.ch/public/modpack/{}/{}",
-            req.pack_id, req.version_id
+            "{}/modpack/{}/{}",
+            FTB_API_BASE, req.pack_id, req.version_id
         ))
         .header("User-Agent", "msm/0.1")
         .send().await
@@ -169,8 +172,8 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
             file.url.clone()
         } else {
             format!(
-                "https://api.modpacks.ch/public/modpack/{}/{}/file/{}",
-                req.pack_id, req.version_id, file.id
+                "{}/modpack/{}/{}/file/{}",
+                FTB_API_BASE, req.pack_id, req.version_id, file.id
             )
         };
 

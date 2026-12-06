@@ -1187,7 +1187,7 @@ pub async fn ftb_search(
     let term = params.get("term").cloned().unwrap_or_default();
 
     let search: serde_json::Value = match state.http_client
-        .get("https://api.modpacks.ch/public/modpack/search/20")
+        .get(format!("{}/modpack/search/20", crate::ftb::FTB_API_BASE))
         .query(&[("term", &term)])
         .header("User-Agent", "msm/0.1")
         .send().await
@@ -1214,7 +1214,7 @@ pub async fn ftb_search(
         let client = state.http_client.clone();
         async move {
             client
-                .get(format!("https://api.modpacks.ch/public/modpack/{}", id))
+                .get(format!("{}/modpack/{}", crate::ftb::FTB_API_BASE, id))
                 .header("User-Agent", "msm/0.1")
                 .send().await.ok()?
                 .error_for_status().ok()?
