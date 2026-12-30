@@ -19,7 +19,7 @@ FROM eclipse-temurin:25-jre AS java25
 # ── Runtime ────────────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash ca-certificates tini \
+    && apt-get install -y --no-install-recommends bash ca-certificates tini tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # MSM discovers Java installs in /usr/lib/jvm by directory name (temurin-<version>)

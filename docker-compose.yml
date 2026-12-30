@@ -14,6 +14,7 @@ services:
     volumes:
       - msm-data:/data
     environment:
+      TZ: Europe/Helsinki   # time zone for backup and restart schedules
       # Optional — these override /data/msm/config.toml (see README → Environment variables)
       # MSM_WEB_PASSWORD: "a long random password"
       # MSM_API_TOKEN: "read-only token for Homepage"
