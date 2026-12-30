@@ -27,7 +27,8 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Players page: every player with saved data, their last position, a read-only inventory / ender chest view, and "Move to spawn" for players stuck somewhere (server must be stopped; the old player file is kept as `.msm-bak`)
 - Kick players and make or remove operators
 - Setup wizard for new instances — pick NeoForge, Forge or Fabric, then choose the Minecraft and loader versions from dropdowns
-- Disk usage per server
+- Disk usage per server, and a warning when a disk is nearly full (below 10 GB unless you set `alert_below_gb` — see [Low disk space](#low-disk-space))
+- Daily check for newer versions: a badge shows how many updates a server has. Nothing is installed by itself
 
 ### Backups
 - zstd-compressed tar archives
@@ -38,6 +39,7 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Restoring first saves the current state as a backup, so a restore can be undone
 - Every modpack, loader, mod or datapack update first takes a full, labelled backup, with a one-click **Roll back** on the Backups page
 - Backups from before updates and restores are kept outside the normal rotation (newest 3)
+- A backup or update that wouldn't fit on the disk is refused before anything is touched
 - If the server stops while it's being backed up, that backup is discarded and reported as failed; scheduled restarts wait for a running backup
 
 ### Mods, datapacks & modpacks
@@ -60,7 +62,7 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Crash summary in the dashboard and on Discord: what went wrong and which mods are suspected
 - Cron-based scheduled restarts with in-game countdown warnings (5 min / 1 min / 30 s / 10 s)
 - Console commands sent at a fixed interval while the server runs
-- Discord alerts when TPS stays low or memory use is high
+- Discord alerts when TPS stays low, memory use is high or a disk is nearly full
 
 ### Discord Bot
 | Command | Description |
@@ -80,7 +82,7 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 | `/ip` | Show the server's current public IP address |
 | `/modpack [instance]` | Get the server's modpack: the `.mrpack` for any launcher, plus the self-updating Prism instance when `public_url` is set (reply visible only to you) |
 
-The bot also posts notifications to a configured channel when servers start, stop or crash, backups finish or fail, mods or datapacks are installed, and health alerts fire. Choose which ones under **Discord** in the dashboard.
+The bot also posts notifications to a configured channel when servers start, stop or crash, backups finish or fail, mods or datapacks are installed, and health alerts fire. It can also announce available updates (off by default). Choose which ones under **Discord** in the dashboard.
 
 ## Requirements
 
@@ -181,6 +183,15 @@ channel_id = 123456789012345678
 2. Enable Developer Mode in Discord (Settings → Advanced) then right-click your server → Copy Server ID (`guild_id`) and right-click your notification channel → Copy Channel ID (`channel_id`)
 3. Invite the bot via OAuth2 → URL Generator with scopes `bot` + `applications.commands` and at minimum the **Send Messages** permission
 
+### Low disk space
+
+MSM checks the disks holding servers and backups every 10 minutes and warns on the dashboard and on Discord below 10 GB of free space. To change the limit (0 turns the warning off):
+
+```toml
+[disk]
+alert_below_gb = 25
+```
+
 ### Adding a server instance
 
 **Option A — Setup wizard:** open the dashboard, click **Add server** and choose **New server**. Pick a loader and versions; the server is installed to `~/.local/share/msm/servers/<name>/` unless you enter a different directory.
@@ -246,6 +257,10 @@ Open the server's **⋮** menu and choose **Update version**, or update mods and
 5. leaves the server running if it was running before
 
 If something goes wrong, the backup is restored and the server is started again if it was running. If another server is running, the test start is skipped, because only one can run at a time.
+
+An update needs free disk space for the backup plus another copy of the server, because undoing it unpacks the backup next to the current files. MSM checks this before it warns anyone.
+
+**Available updates** are looked for once a day and listed on the **Overview** page. For a modpack server that's the pack and the mods you added yourself; otherwise the loader and all mods. Datapacks are always included. Only versions for your current Minecraft version count.
 
 **Modpacks** from Modrinth and FTB are updated as a whole. The dialog first shows what changes:
 

@@ -58,6 +58,7 @@
 
   <!-- ═══════════════════════════════ SERVER VIEW ═══════ -->
   <div id="view-server" class="view-server hidden">
+    <div id="disk-banner" class="disk-banner hidden" role="alert"></div>
     <header class="server-header">
       <button id="server-title" class="server-title" onclick="openServerSwitcher()" aria-label="Switch server">
         <span id="server-icon" class="server-icon"></span>
@@ -91,6 +92,7 @@
     <div id="tab-overview" class="tab-panel scroll-panel hidden">
       <div class="page">
         <div id="crash-panel" class="crash-panel hidden"></div>
+        <section id="updates-panel" class="card updates-panel hidden"></section>
         <div class="tiles">
           <div class="tile"><b id="tile-players">–</b><span>Players online</span></div>
           <div class="tile"><b id="tile-tps">–</b><span>TPS, 20 is ideal</span></div>
@@ -1015,12 +1017,16 @@
           <input type="checkbox" id="dn-backup-failed">
         </label>
         <label class="prop-row prop-row-check">
-          <span class="prop-label">Health alerts (TPS / RAM)</span>
+          <span class="prop-label">Health alerts (TPS / RAM / disk)</span>
           <input type="checkbox" id="dn-health-alerts">
         </label>
         <label class="prop-row prop-row-check">
           <span class="prop-label">Mods / datapacks installed</span>
           <input type="checkbox" id="dn-mods-installed">
+        </label>
+        <label class="prop-row prop-row-check">
+          <span class="prop-label">Updates available</span>
+          <input type="checkbox" id="dn-updates-available">
         </label>
       </div>
       <span id="discord-notify-msg" class="settings-msg hidden"></span>

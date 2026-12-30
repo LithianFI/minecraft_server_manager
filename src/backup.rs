@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::config::data_dir;
+use crate::disk;
 use crate::datapack_mgr::{self, DatapackLock};
 use crate::mod_mgr::{self, ModLock};
 use crate::scheduler::parse_cron;
@@ -248,10 +249,57 @@ async fn plan_backup(state: &AppState, instance_id: &str, kind: &BackupKind) -> 
     Ok((inst.config.server.path.clone(), manifest, backup.map(|b| b.keep_count).unwrap_or(10)))
 }
 
+/// A backup of the same kind compresses about as well; without one, assume no compression.
+fn estimate_size(instance_id: &str, server: &Path, world_only: bool) -> u64 {
+    match list_backups(instance_id).iter().find(|b| b.world_only == Some(world_only)) {
+        // Worlds grow
+        Some(last) => last.size_bytes + last.size_bytes / 10,
+        None if world_only => world_size(server),
+        None => disk::dir_size(server),
+    }
+}
+
+fn world_size(server: &Path) -> u64 {
+    let level = level_name(server);
+    let Ok(entries) = fs::read_dir(server) else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| is_world_dir(&e.file_name().to_string_lossy(), &level))
+        .map(|e| disk::dir_size(&e.path()))
+        .sum()
+}
+
+async fn ensure_room_for_backup(state: &AppState, instance_id: &str, server: &Path, world_only: bool) -> Result<(), String> {
+    let (read, id, server) = (state.disk_space, instance_id.to_string(), server.to_path_buf());
+    tokio::task::spawn_blocking(move || {
+        disk::ensure_fits(read, "this backup", &[(&backup_dir(&id), estimate_size(&id, &server, world_only))])
+    })
+    .await
+    .map_err(|e| format!("Checking the disk space failed: {}", e))?
+}
+
+/// An update needs room for its backup, and for undoing it: a restore unpacks the whole backup
+/// before it deletes the current files.
+pub async fn ensure_room_for_update(state: &AppState, instance_id: &str) -> Result<(), String> {
+    let (read, id) = (state.disk_space, instance_id.to_string());
+    let server = {
+        let instances = state.instances.read().await;
+        let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+        inst.config.server.path.clone()
+    };
+    tokio::task::spawn_blocking(move || {
+        let backup = (backup_dir(&id), estimate_size(&id, &server, false));
+        disk::ensure_fits(read, "this update, its backup and undoing it if it fails", &[(&backup.0, backup.1), (&server, disk::dir_size(&server))])
+    })
+    .await
+    .map_err(|e| format!("Checking the disk space failed: {}", e))?
+}
+
 /// `run_id` is the run being backed up, or None when the server is stopped.
 async fn create_backup(state: &AppState, instance_id: &str, kind: BackupKind, run_id: Option<u64>) -> Result<BackupInfo, String> {
     let (server_path, manifest, keep_count) = plan_backup(state, instance_id, &kind).await?;
     let world_only = manifest.world_only;
+    ensure_room_for_backup(state, instance_id, &server_path, world_only).await?;
     let manifest = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
 
     let dir = backup_dir(instance_id);

@@ -334,7 +334,11 @@ pub async fn restore_backup(
     State(state): State<Arc<AppState>>,
     Path((id, filename)): Path<(String, String)>,
 ) -> ApiResult<Json<backup::RestoreOutcome>> {
-    run_to_completion(async move { backup::restore_backup(&state, &id, &filename).await })
+    run_to_completion(async move {
+        let outcome = backup::restore_backup(&state, &id, &filename).await?;
+        crate::update_check::recheck(state, id);
+        Ok(outcome)
+    })
         .await
         .map(Json)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))
@@ -1514,6 +1518,8 @@ pub struct DiskUsage {
     pub world_size_bytes: u64,
     pub server_dir_size_bytes: u64,
     pub backup_size_bytes: u64,
+    /// Of the disk the server is on
+    pub free_bytes: Option<u64>,
 }
 
 pub async fn get_disk_usage(
@@ -1528,13 +1534,14 @@ pub async fn get_disk_usage(
         (inst.config.server.path.clone(), id.clone())
     };
 
+    let read_space = state.disk_space;
     let usage = tokio::task::spawn_blocking(move || {
         let level_name = parse_server_properties(&server_path)
             .ok()
             .and_then(|props| props.get("level-name").cloned())
             .unwrap_or_else(|| "world".to_string());
-        let world_size = dir_size_bytes(&server_path.join(&level_name));
-        let server_dir_size = dir_size_bytes(&server_path);
+        let world_size = crate::disk::dir_size(&server_path.join(&level_name));
+        let server_dir_size = crate::disk::dir_size(&server_path);
         let backup_size = backup::list_backups(&id_clone)
             .iter()
             .map(|b| b.size_bytes)
@@ -1543,33 +1550,13 @@ pub async fn get_disk_usage(
             world_size_bytes: world_size,
             server_dir_size_bytes: server_dir_size,
             backup_size_bytes: backup_size,
+            free_bytes: read_space(&server_path).ok().map(|s| s.free),
         }
     })
     .await
     .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
 
     Ok(Json(usage))
-}
-
-fn dir_size_bytes(path: &std::path::Path) -> u64 {
-    if !path.exists() {
-        return 0;
-    }
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(path) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_symlink() {
-                continue;
-            }
-            if p.is_dir() {
-                total += dir_size_bytes(&p);
-            } else if let Ok(meta) = entry.metadata() {
-                total += meta.len();
-            }
-        }
-    }
-    total
 }
 
 // ── Metrics history ───────────────────────────────────────────────────────────

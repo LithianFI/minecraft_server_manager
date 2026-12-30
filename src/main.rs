@@ -5,6 +5,7 @@ mod ban;
 mod config;
 mod crash;
 mod discord;
+mod disk;
 mod distribution;
 mod files;
 mod ftb;
@@ -24,6 +25,7 @@ mod setup;
 mod sse;
 mod state;
 mod update;
+mod update_check;
 mod whitelist;
 
 use std::net::SocketAddr;
@@ -117,6 +119,8 @@ async fn main() {
         discord_notify,
         http_client,
         metrics_db,
+        disk_space: disk::read_space,
+        low_disks: Default::default(),
     });
 
     let port = state
@@ -231,6 +235,8 @@ async fn main() {
     restart::start_restart_schedulers(state.clone());
     scheduler::start_command_schedulers(state.clone());
     start_instance_watcher(state.clone());
+    disk::start_monitor(state.clone());
+    update_check::start_checker(state.clone());
 
     // Sync master whitelist and bans to all instance directories on startup
     {

@@ -258,7 +258,21 @@ pub struct PackVersionInfo {
     pub game_versions: Vec<String>,
     #[serde(default)]
     pub loaders: Vec<String>,
+    /// "release", "beta", "alpha" or (FTB) "archived"; empty when unknown
+    #[serde(default, alias = "version_type")]
+    pub channel: String,
     pub date_published: String,
+}
+
+impl PackVersionInfo {
+    pub fn is_test_version(&self) -> bool {
+        matches!(self.channel.to_ascii_lowercase().as_str(), "alpha" | "beta")
+    }
+
+    /// Withdrawn by its author
+    pub fn is_archived(&self) -> bool {
+        self.channel.eq_ignore_ascii_case("archived")
+    }
 }
 
 #[derive(Serialize)]

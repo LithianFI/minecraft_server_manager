@@ -9,7 +9,24 @@ use tokio::fs;
 pub struct GlobalConfig {
     pub discord: Option<DiscordConfig>,
     pub web: Option<WebConfig>,
+    pub disk: Option<DiskConfig>,
 }
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiskConfig {
+    /// Warn when a disk with servers or backups has less free space than this; 0 turns it off
+    #[serde(default = "default_alert_below_gb")]
+    pub alert_below_gb: u64,
+}
+
+impl Default for DiskConfig {
+    fn default() -> Self {
+        DiskConfig { alert_below_gb: default_alert_below_gb() }
+    }
+}
+
+fn default_alert_below_gb() -> u64 { 10 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct DiscordConfig {
@@ -42,6 +59,8 @@ pub struct DiscordNotifyConfig {
     pub health_alerts: bool,
     #[serde(default = "default_true")]
     pub mods_installed: bool,
+    #[serde(default)]
+    pub updates_available: bool,
 }
 
 impl Default for DiscordNotifyConfig {
@@ -54,6 +73,7 @@ impl Default for DiscordNotifyConfig {
             backup_failed: true,
             health_alerts: true,
             mods_installed: true,
+            updates_available: false,
         }
     }
 }
@@ -331,7 +351,7 @@ mod tests {
 
     #[test]
     fn file_credentials_are_not_serialized_when_empty() {
-        let cfg = GlobalConfig { discord: Some(DiscordConfig::default()), web: None };
+        let cfg = GlobalConfig { discord: Some(DiscordConfig::default()), web: None, disk: None };
         let out = toml::to_string(&cfg).unwrap();
         assert!(!out.contains("token") && !out.contains("guild_id"), "{}", out);
     }

@@ -3,6 +3,7 @@ use std::time::Duration;
 use tokio::sync::broadcast;
 use poise::serenity_prelude as serenity;
 
+use crate::{disk, update_check::AvailableUpdate};
 use crate::{
     backup,
     config::{DiscordConfig, DiscordNotifyConfig},
@@ -688,6 +689,20 @@ async fn seed(ctx: Context<'_>) -> Result<(), Error> {
     Ok(())
 }
 
+/// Discord refuses messages over 2000 characters
+const MAX_LISTED_UPDATES: usize = 15;
+
+fn updates_message(instance_id: &str, updates: &[AvailableUpdate]) -> String {
+    let mut msg = format!("⬆️ Updates available for **{}**:", instance_id);
+    for update in updates.iter().take(MAX_LISTED_UPDATES) {
+        msg.push_str(&format!("\n• {}: {} → {}", update.name, update.from, update.to));
+    }
+    if updates.len() > MAX_LISTED_UPDATES {
+        msg.push_str(&format!("\n…and {} more", updates.len() - MAX_LISTED_UPDATES));
+    }
+    msg
+}
+
 // ── Notification task ─────────────────────────────────────────────────────────
 
 async fn notify_task(
@@ -749,6 +764,12 @@ async fn notify_task(
                         let icon = if kind == "tps" { "⚠️" } else { "🔥" };
                         Some(format!("{} **{}** health alert: {}", icon, instance_id, message))
                     }
+                    WsEvent::DiskLow { disk } if cfg.health_alerts => Some(format!(
+                        "💽 Low disk space: {} free of {}. Backups and updates that don't fit will be refused.",
+                        disk::format_size(disk.free_bytes), disk::format_size(disk.total_bytes)
+                    )),
+                    WsEvent::UpdatesFound { instance_id, updates } if cfg.updates_available =>
+                        Some(updates_message(instance_id, updates)),
                     WsEvent::ModsInstalled { instance_id, mods } if cfg.mods_installed => {
                         let mut msg = format!(
                             "📦 **{}** mod{} installed on **{}**:\n",

@@ -64,6 +64,9 @@ struct FtbPackVersion {
     updated: i64,
     #[serde(default)]
     private: bool,
+    /// "release", "beta", "alpha" or "archived"
+    #[serde(default, rename = "type")]
+    channel: String,
     #[serde(default)]
     targets: Vec<FtbTarget>,
 }
@@ -265,6 +268,7 @@ pub async fn list_pack_versions(client: &reqwest::Client, pack: &FtbPack) -> Res
                 version_number: v.name.clone(),
                 game_versions: of_kind("game", |t| &t.version),
                 loaders: of_kind("modloader", |t| &t.name),
+                channel: v.channel,
                 date_published: chrono::DateTime::from_timestamp(v.updated, 0).map(|d| d.to_rfc3339()).unwrap_or_default(),
                 name: v.name,
             }

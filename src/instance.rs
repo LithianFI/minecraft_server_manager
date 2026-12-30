@@ -796,6 +796,8 @@ pub(crate) mod tests {
                 .build()
                 .unwrap(),
             metrics_db: crate::metrics_db::MetricsDb::open_memory(),
+            disk_space: crate::disk::tests::plenty,
+            low_disks: Default::default(),
         });
         (state, dir)
     }

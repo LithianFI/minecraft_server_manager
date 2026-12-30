@@ -19,10 +19,11 @@ pub async fn sse_handler(
 
     let mut init: Vec<Result<Event, Infallible>> = Vec::new();
     {
+        let low_disks = state.low_disks.read().await.clone();
         let instances = state.instances.read().await;
         let infos: Vec<InstanceInfo> = instances.values().map(|i| i.into()).collect();
 
-        if let Ok(json) = serde_json::to_string(&json!({"type": "init", "instances": infos})) {
+        if let Ok(json) = serde_json::to_string(&json!({"type": "init", "instances": infos, "low_disks": low_disks})) {
             init.push(Ok(Event::default().data(json)));
         }
 

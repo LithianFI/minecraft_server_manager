@@ -52,6 +52,7 @@ function handleEvent(ev) {
       instances.clear()
       ev.instances.forEach(i => instances.set(i.id, i))
       instancesReady = true
+      renderDiskBanner(ev.low_disks)
       renderServerList()
       refreshDetail(instances.get(detailId))
       applyRoute()
@@ -178,6 +179,10 @@ function handleEvent(ev) {
     }
     case 'update_failed':
       onUpdateFinished(ev.instance_id, ev.error)
+      break
+
+    case 'low_disks':
+      renderDiskBanner(ev.disks)
       break
 
     case 'instance_updated': {
@@ -501,8 +506,16 @@ function renderServerList() {
     <button class="side-btn server-item ${inst.id === detailId ? 'active' : ''}" onclick="navigate(${jsArg(inst.id)})" ${inst.id === detailId ? 'aria-current="true"' : ''}>
       <span class="server-icon">${serverIconHTML(inst.id)}</span>
       <span class="server-item-text"><span class="server-item-name">${esc(inst.display_name)}</span>${statusHTML(inst)}</span>
+      ${updateBadgeHTML(inst)}
     </button>`).join('')
   for (const id of instances.keys()) probeServerIcon(id)
+}
+
+function updateBadgeHTML(inst) {
+  const count = inst.available_updates.length
+  if (!count) return ''
+  const text = `${count} update${count === 1 ? '' : 's'} available`
+  return `<span class="update-badge" title="${text}" aria-label="${text}">${count}</span>`
 }
 
 function statusHTML(inst) {
@@ -565,6 +578,7 @@ function refreshDetail(inst) {
   refreshTiles(inst)
   renderOnlinePlayers(inst)
   refreshCrashPanel(inst)
+  refreshUpdatesPanel(inst)
 }
 
 function refreshServerMeta(inst) {
@@ -635,6 +649,42 @@ function refreshCrashPanel(inst) {
       ${report}
     </div>
     ${rows}`
+}
+
+// ─── Available updates and disk space ─────────────────────────────────────────
+function refreshUpdatesPanel(inst) {
+  const panel = document.getElementById('updates-panel')
+  panel.classList.toggle('hidden', inst.available_updates.length === 0)
+  const row = (title, detail, dialog) => `<div class="row">
+    <div class="row-main"><div class="row-title">${esc(title)}</div><div class="row-sub">${esc(detail)}</div></div>
+    <button class="btn-outline" onclick="openFoundUpdates(this, '${dialog}')">Update…</button></div>`
+  const ofKind = kind => inst.available_updates.filter(u => u.kind === kind)
+  const grouped = (kind, dialog) => {
+    const found = ofKind(kind)
+    return found.length ? row(`${found.length} ${kind}${found.length === 1 ? '' : 's'}`, found.map(u => u.name).join(', '), dialog) : ''
+  }
+  panel.innerHTML = '<h2>Updates available</h2><div class="rows">' +
+    [...ofKind('pack'), ...ofKind('loader')].map(u => row(u.name, `${u.from} → ${u.to}`, 'version')).join('') +
+    grouped('mod', 'mods') + grouped('datapack', 'datapacks') + '</div>'
+}
+
+async function openFoundUpdates(btn, dialog) {
+  if (dialog === 'version') return openUpdateModal('version')
+  // The dialog lists what the page's own check found
+  const id = detailId
+  btn.disabled = true
+  await (dialog === 'mods' ? doCheckUpdates() : doCheckDatapackUpdates())
+  btn.disabled = false
+  if (detailId !== id) return
+  const updates = (dialog === 'mods' ? modsData : datapacksData).get(id)?.updates
+  if (updates?.length) openUpdateModal(dialog)
+  else goPage('content', dialog)   // shows what the check said
+}
+
+function renderDiskBanner(disks) {
+  const banner = document.getElementById('disk-banner')
+  banner.classList.toggle('hidden', disks.length === 0)
+  banner.innerHTML = disks.map(d => `<div>${icon('warning')}<span><b>Low disk space:</b> ${fmtSize(d.free_bytes)} free of ${fmtSize(d.total_bytes)} (${esc(d.path)}). Backups and updates that don't fit are refused.</span></div>`).join('')
 }
 
 // ─── Player rows and actions ──────────────────────────────────────────────────
@@ -3576,6 +3626,11 @@ function renderUpdatePackChoices() {
     ? newer.map(v => packVersionOption(v)).join('')
     : '<option value="">Already on the newest version</option>'
   newSel.disabled = !newer.length
+  // Suggest the version the daily check found: the newest one may be for another Minecraft version
+  const inst = instances.get(_updateId)
+  const found = inst.available_updates.find(u => u.kind === 'pack')
+  const suggested = found && newer.find(v => v.version_number === found.to && v.game_versions.includes(inst.minecraft_version))
+  if (suggested) newSel.value = suggested.id
   previewPackUpdate()
 }
 
@@ -3928,7 +3983,7 @@ function renderDiskUsage(data) {
     ${row('World',      data.world_size_bytes,      'var(--green)')}
     ${row('Server dir', data.server_dir_size_bytes, 'var(--blue)')}
     ${row('Backups',    data.backup_size_bytes,     'var(--amber)')}
-  </div>`
+  </div>${data.free_bytes == null ? '' : `<p class="settings-hint">${fmtSize(data.free_bytes)} free on this disk</p>`}`
 }
 
 // ─── Stats tab ────────────────────────────────────────────────────────────────
@@ -4402,6 +4457,7 @@ async function openDiscordNotifyModal() {
   document.getElementById('dn-backup-failed').checked = cfg.backup_failed
   document.getElementById('dn-health-alerts').checked = cfg.health_alerts
   document.getElementById('dn-mods-installed').checked = cfg.mods_installed
+  document.getElementById('dn-updates-available').checked = cfg.updates_available
   document.getElementById('discord-notify-msg').classList.add('hidden')
   document.getElementById('discord-notify-modal').classList.remove('hidden')
 }
@@ -4423,6 +4479,7 @@ async function saveDiscordNotify() {
     backup_failed:   document.getElementById('dn-backup-failed').checked,
     health_alerts:   document.getElementById('dn-health-alerts').checked,
     mods_installed:  document.getElementById('dn-mods-installed').checked,
+    updates_available: document.getElementById('dn-updates-available').checked,
   }
   const res = await fetch('/api/discord-notify', {
     method: 'POST',

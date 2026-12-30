@@ -259,6 +259,9 @@ async fn run(state: Arc<AppState>, id: String, job: Arc<UpdateJob>, request: Upd
         let instances = state.instances.read().await;
         instances.get(&id).map(|i| (i.config.instance.minecraft_version.clone(), i.config.instance.loader_version.clone().unwrap_or_default()))
     };
+    if error.is_none() {
+        crate::update_check::recheck(state.clone(), id.clone());
+    }
     // A new update may start as soon as this one is announced as finished
     drop(job);
     let _ = state.log_tx.send(match (error, versions) {
@@ -273,6 +276,8 @@ async fn perform(state: &Arc<AppState>, id: &str, job: &Arc<UpdateJob>, request:
 }
 
 async fn apply(state: &Arc<AppState>, id: &str, job: &Arc<UpdateJob>, prepared: Prepared, warning_secs: u64) -> Result<(), Failure> {
+    // Before players are warned or the server is stopped
+    backup::ensure_room_for_update(state, id).await?;
     let was_running = !is_stopped(state, id).await;
     if was_running {
         job.enter(Phase::Countdown)?;
@@ -574,6 +579,24 @@ mod tests {
         assert!(matches!(result, Err(Failure::Error(e)) if e.contains("nothing was changed")));
         wait_for(&state, InstanceStatus::Running).await;
         assert!(server.join("mods/m-1.jar").exists());
+        stop(&state).await;
+    }
+
+    #[tokio::test]
+    async fn full_disk_stops_an_update_before_anything_happens() {
+        let (mut state, server, meta, _guard) = instance("update-full-disk").await;
+        Arc::get_mut(&mut state).unwrap().disk_space = crate::disk::tests::nearly_full;
+        let (prepared, job) = setup_server(&state, &server, &meta, "good").await;
+        instance::start_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Running).await;
+        state.instances.write().await.get_mut("a").unwrap().players.insert("Steve".into());
+
+        let result = apply(&state, "a", &job, prepared, 60).await;
+        assert!(matches!(result, Err(Failure::Error(e)) if e.contains("Not enough disk space")));
+        assert_eq!(status_of(&state).await, InstanceStatus::Running);
+        assert_eq!(job.status().phase, Phase::Preparing, "nobody was warned");
+        assert!(backup::do_create_backup(&state, "a").await.unwrap_err().contains("Not enough disk space"));
+        assert!(list_backups("a").is_empty() && server.join("mods/m-1.jar").exists());
         stop(&state).await;
     }
 

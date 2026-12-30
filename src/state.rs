@@ -62,6 +62,8 @@ pub struct InstanceState {
     pub last_crash: Option<crate::crash::CrashSummary>,
     /// Set while an update test-starts the server: no auto-restart or Discord notices
     pub test_starting: bool,
+    /// What the last daily check found
+    pub available_updates: Vec<crate::update_check::AvailableUpdate>,
 }
 
 impl InstanceState {
@@ -88,6 +90,7 @@ impl InstanceState {
             last_deaths: HashMap::new(),
             last_crash: None,
             test_starting: false,
+            available_updates: Vec::new(),
         }
     }
 }
@@ -115,6 +118,7 @@ pub struct InstanceInfo {
     pub modrinth_version_id: Option<String>,
     /// "modrinth" or "ftb" for a server made from a modpack
     pub pack_source: Option<&'static str>,
+    pub available_updates: Vec<crate::update_check::AvailableUpdate>,
 }
 
 impl From<&InstanceState> for InstanceInfo {
@@ -144,6 +148,7 @@ impl From<&InstanceState> for InstanceInfo {
             modrinth_project_id: s.config.instance.modrinth_project_id.clone(),
             modrinth_version_id: s.config.instance.modrinth_version_id.clone(),
             pack_source: s.config.instance.pack().map(|p| p.source()),
+            available_updates: s.available_updates.clone(),
         }
     }
 }
@@ -246,6 +251,19 @@ pub enum WsEvent {
         kind: String,
         message: String,
     },
+    /// A disk just became nearly full
+    DiskLow {
+        disk: crate::disk::LowDisk,
+    },
+    /// All nearly full disks; empty once there is space again
+    LowDisks {
+        disks: Vec<crate::disk::LowDisk>,
+    },
+    /// Newer versions that weren't known before
+    UpdatesFound {
+        instance_id: String,
+        updates: Vec<crate::update_check::AvailableUpdate>,
+    },
     CrashDetected {
         instance_id: String,
         summary: crate::crash::CrashSummary,
@@ -284,4 +302,7 @@ pub struct AppState {
     pub discord_notify: Arc<RwLock<DiscordNotifyConfig>>,
     pub http_client: reqwest::Client,
     pub metrics_db: crate::metrics_db::MetricsDb,
+    pub disk_space: crate::disk::SpaceReader,
+    /// Disks that are nearly full
+    pub low_disks: RwLock<Vec<crate::disk::LowDisk>>,
 }
