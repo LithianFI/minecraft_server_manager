@@ -6,7 +6,9 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 
-use crate::state::{AppState, InstanceStatus, WsEvent};
+use crate::pack_update::{Origin, Release, ReleaseFile, StagedUpdate};
+use crate::state::{AppState, WsEvent};
+use crate::update::UpdateJob;
 
 // ── Modrinth API types ─────────────────────────────────────────────────────────
 
@@ -230,6 +232,7 @@ async fn do_import(state: &Arc<AppState>, req: ImportRequest) -> Result<(), Stri
             port: req.port,
             modrinth_project_id: Some(modrinth_project_id),
             modrinth_version_id: Some(req.version_id.clone()),
+            ftb_pack: None,
         },
         crate::config::ServerConfig {
             path: server_path,
@@ -289,16 +292,65 @@ pub async fn list_pack_versions(
     Ok(PackVersions { title: project.title, installed_version_id, versions })
 }
 
-/// Downloads a pack version's .mrpack and parses its manifest.
-pub(crate) async fn fetch_pack(state: &Arc<AppState>, version_id: &str) -> Result<(ModrinthVersion, Vec<u8>, PackIndex), String> {
-    let version: ModrinthVersion = state.http_client
+/// The modpack a server was made from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PackRef {
+    /// The installed version is unknown for packs imported before MSM recorded it
+    Modrinth { project_id: String, version_id: Option<String> },
+    Ftb(crate::config::FtbPack),
+}
+
+impl PackRef {
+    pub fn source(&self) -> &'static str {
+        match self {
+            PackRef::Modrinth { .. } => "modrinth",
+            PackRef::Ftb(_) => "ftb",
+        }
+    }
+
+    pub fn installed_version(&self) -> Option<String> {
+        match self {
+            PackRef::Modrinth { version_id, .. } => version_id.clone(),
+            PackRef::Ftb(pack) => Some(pack.version_id.to_string()),
+        }
+    }
+
+    pub async fn list_versions(&self, client: &reqwest::Client) -> Result<PackVersions, String> {
+        match self {
+            PackRef::Modrinth { project_id, version_id } => list_pack_versions(client, project_id, version_id.clone()).await,
+            PackRef::Ftb(pack) => crate::ftb::list_pack_versions(client, pack).await,
+        }
+    }
+
+    pub async fn load_release(&self, state: &AppState, instance_dir: &Path, version_id: &str) -> Result<Release, String> {
+        match self {
+            PackRef::Modrinth { project_id, .. } => load_mrpack_release(state, instance_dir, project_id, version_id).await,
+            PackRef::Ftb(pack) => crate::ftb::load_release(&state.http_client, pack.pack_id, version_id).await,
+        }
+    }
+}
+
+async fn fetch_version(client: &reqwest::Client, version_id: &str) -> Result<ModrinthVersion, String> {
+    client
         .get(format!("https://api.modrinth.com/v2/version/{}", version_id))
         .header("User-Agent", "msm/0.1")
         .send().await
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("Failed to fetch version {}: {}", version_id, e))?
         .json().await
-        .map_err(|e| format!("Failed to parse version {}: {}", version_id, e))?;
+        .map_err(|e| format!("Failed to parse version {}: {}", version_id, e))
+}
+
+const PACK_CACHE_DIR: &str = "pack-cache";
+
+/// A modpack version's .mrpack, downloaded once and kept in the instance folder.
+pub(crate) async fn cached_mrpack(state: &AppState, instance_dir: &Path, version_id: &str) -> Result<PathBuf, String> {
+    check_file_name(version_id)?;
+    let path = instance_dir.join(PACK_CACHE_DIR).join(format!("{}.mrpack", version_id));
+    if path.exists() {
+        return Ok(path);
+    }
+    let version = fetch_version(&state.http_client, version_id).await?;
     let file = version.files.iter()
         .find(|f| f.primary)
         .ok_or_else(|| format!("Version {} has no primary file", version_id))?;
@@ -309,166 +361,152 @@ pub(crate) async fn fetch_pack(state: &Arc<AppState>, version_id: &str) -> Resul
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("Download failed: {}", e))?
         .bytes().await
-        .map_err(|e| format!("Download read error: {}", e))?
-        .to_vec();
-    let b = bytes.clone();
-    let index = tokio::task::spawn_blocking(move || parse_mrpack_index(&b))
-        .await
-        .map_err(|_| "Manifest parse task panicked".to_string())??;
-    Ok((version, bytes, index))
+        .map_err(|e| format!("Download read error: {}", e))?;
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    // Renamed into place, so an interrupted write isn't mistaken for the pack
+    let partial = path.with_extension(format!("{}.partial", chrono::Utc::now().timestamp_micros()));
+    std::fs::write(&partial, bytes)
+        .and_then(|_| std::fs::rename(&partial, &path))
+        .map_err(|e| format!("Failed to cache modpack: {}", e))?;
+    Ok(path)
 }
 
-/// Updates an imported Modrinth modpack in place: backs up, removes files the old version
-/// shipped that the new one doesn't, downloads changed files, applies the new overrides
-/// (overwriting configs), and reinstalls the loader if the pack changed it.
-pub async fn update_modpack(
-    state: Arc<AppState>,
-    instance_id: String,
-    new_version_id: String,
-    installed_version_id: Option<String>,
-) {
-    let result = do_update_modpack(&state, &instance_id, &new_version_id, installed_version_id).await;
-    let ok = result.is_ok();
-    let _ = state.log_tx.send(match result {
-        Ok((minecraft_version, loader_version)) => WsEvent::UpdateDone { instance_id: instance_id.clone(), minecraft_version, loader_version },
-        Err(error) => WsEvent::UpdateFailed { instance_id: instance_id.clone(), error },
-    });
-    if ok {
-        crate::distribution::announce_update(&state, &instance_id).await;
-    }
-}
-
-async fn do_update_modpack(
-    state: &Arc<AppState>,
-    instance_id: &str,
-    new_version_id: &str,
-    installed_version_id: Option<String>,
-) -> Result<(String, String), String> {
-    let log = |msg: &str| {
-        let _ = state.log_tx.send(WsEvent::UpdateLog { instance_id: instance_id.to_string(), message: msg.to_string() });
-    };
-
-    let _files = crate::instance::lock_files(state, instance_id).await?;
-    let (server_path, instance_dir, project_id, stored_version, old_mc, old_loader, old_loader_version) = {
-        let instances = state.instances.read().await;
-        let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
-        if !matches!(inst.status, InstanceStatus::Stopped | InstanceStatus::Crashed) {
-            return Err("Server must be stopped before updating.".to_string());
+/// Only the installed version's .mrpack is needed after an update.
+fn prune_pack_cache(instance_dir: &Path, installed: &str) {
+    let keep = format!("{}.mrpack", installed);
+    let Ok(entries) = std::fs::read_dir(instance_dir.join(PACK_CACHE_DIR)) else { return };
+    for entry in entries.flatten().filter(|e| e.file_name() != keep.as_str()) {
+        if let Err(e) = std::fs::remove_file(entry.path()) {
+            tracing::warn!("Failed to remove {}: {}", entry.path().display(), e);
         }
-        let meta = &inst.config.instance;
-        (
-            inst.config.server.path.clone(),
-            inst.instance_dir.clone(),
-            meta.modrinth_project_id.clone().ok_or("This instance wasn't imported from a Modrinth modpack")?,
-            meta.modrinth_version_id.clone(),
-            meta.minecraft_version.clone(),
-            meta.loader.clone(),
-            meta.loader_version.clone(),
-        )
-    };
-    let old_version_id = installed_version_id
-        .or(stored_version)
-        .ok_or("Choose the modpack version that is currently installed")?;
-    if old_version_id == new_version_id {
-        return Err("That version is already installed.".to_string());
     }
+}
 
-    log("Downloading the installed and the new modpack version…");
-    let (old_version, old_bytes, old_index) = fetch_pack(state, &old_version_id).await?;
-    let (new_version, new_bytes, new_index) = fetch_pack(state, new_version_id).await?;
-    if new_version.project_id != project_id {
+async fn load_mrpack_release(state: &AppState, instance_dir: &Path, project_id: &str, version_id: &str) -> Result<Release, String> {
+    let version = fetch_version(&state.http_client, version_id).await?;
+    if version.project_id != project_id {
         return Err("That version belongs to a different modpack.".to_string());
     }
+    let path = cached_mrpack(state, instance_dir, version_id).await?;
+    tokio::task::spawn_blocking(move || read_mrpack_release(path, version.version_number))
+        .await
+        .map_err(|e| format!("Reading the modpack failed: {}", e))?
+}
 
-    let new_mc = new_index.dependencies.get("minecraft").cloned()
-        .ok_or("Modpack has no minecraft version in dependencies")?;
-    if crate::setup::version_key(&new_mc) < crate::setup::version_key(&old_mc) {
-        return Err(format!("That version is for Minecraft {}, older than the installed {}: worlds can't be downgraded.", new_mc, old_mc));
+fn read_mrpack_release(path: PathBuf, version_name: String) -> Result<Release, String> {
+    let bytes = std::fs::read(&path).map_err(|e| format!("Failed to read {}: {}", path.display(), e))?;
+    let index = parse_mrpack_index(&bytes)?;
+    let minecraft = index.dependencies.get("minecraft").cloned().ok_or("Modpack has no minecraft version in dependencies")?;
+    let (loader, loader_version) = detect_loader(&index.dependencies);
+
+    let mut files = std::collections::BTreeMap::new();
+    for file in index.server_files() {
+        safe_pack_path(Path::new("/"), &file.path)?;
+        let Some(url) = file.downloads.first() else { continue };
+        files.insert(file.path.clone(), ReleaseFile {
+            sha512: file.hashes.sha512.clone(),
+            project_id: crate::distribution::project_from_url(url).filter(|_| url.contains("modrinth.com/")),
+            origin: Origin::Url(url.clone()),
+        });
     }
-    let (new_loader, new_loader_version) = detect_loader(&new_index.dependencies);
-    log(&format!(
-        "{} → MC {} | {} {}",
-        new_index.name, new_mc,
-        new_loader.as_deref().map(crate::setup::loader_name).unwrap_or("vanilla"),
-        new_loader_version.as_deref().unwrap_or(""),
-    ));
-
-    log("Taking a full backup before changing anything…");
-    let label = format!("Before updating {} from {} to {}", new_index.name, old_version.version_number, new_version.version_number);
-    let backup = crate::backup::do_create_update_backup(state, instance_id, label).await
-        .map_err(|e| format!("Backup failed, update cancelled: {}", e))?;
-    log(&format!("Backup saved: {} — roll back from the Backups tab if the update misbehaves", backup.filename));
-
-    // Files the old version shipped that the new one doesn't: pack files by path, plus mods
-    // that came in the overrides folder (configs from old overrides are left alone)
-    let (b_old, b_new) = (old_bytes.clone(), new_bytes.clone());
-    let (old_overrides, new_overrides) = tokio::task::spawn_blocking(move || {
-        Ok::<_, String>((override_paths(&b_old)?, override_paths(&b_new)?))
-    }).await.map_err(|_| "Override scan panicked".to_string())??;
-    let new_paths: std::collections::HashSet<&str> = new_index.server_files().iter().map(|f| f.path.as_str())
-        .chain(new_overrides.iter().map(String::as_str))
-        .collect();
-    let stale: Vec<&str> = old_index.server_files().iter().map(|f| f.path.as_str())
-        .chain(old_overrides.iter().map(String::as_str).filter(|p| p.starts_with("mods/")))
-        .filter(|p| !new_paths.contains(p))
-        .collect();
-    for path in &stale {
-        let full = safe_pack_path(&server_path, path)?;
-        match tokio::fs::remove_file(&full).await {
-            Ok(()) => log(&format!("Removed {}", path)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Failed to remove {}: {}", path, e)),
+    // Overrides win over the index, and server-overrides over overrides
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(&bytes)).map_err(|e| format!("Failed to open mrpack archive: {}", e))?;
+    for prefix in ["overrides/", "server-overrides/"] {
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| format!("ZIP read error: {}", e))?;
+            let name = entry.name().map_err(|e| format!("ZIP read error: {}", e))?.into_owned();
+            let Some(relative) = name.strip_prefix(prefix).filter(|r| !r.is_empty() && !entry.is_dir()) else { continue };
+            safe_pack_path(Path::new("/"), relative)?;
+            let mut hasher = Sha512::new();
+            std::io::copy(&mut entry, &mut hasher).map_err(|e| format!("ZIP read error: {}", e))?;
+            files.insert(relative.to_string(), ReleaseFile {
+                sha512: Some(hex::encode(hasher.finalize())),
+                project_id: None,
+                origin: Origin::Archive(name.clone()),
+            });
         }
     }
+    Ok(Release { pack_name: index.name, version_name, minecraft, loader, loader_version, files, archive: Some(path) })
+}
 
-    let files = new_index.server_files();
-    log(&format!("Updating {} pack files…", files.len()));
-    download_pack_files(state, &server_path, &files, log).await?;
+/// A modpack update with every changed file downloaded.
+pub struct ModpackUpdate {
+    version_id: String,
+    staged: Arc<StagedUpdate>,
+}
 
-    log("Applying the new version's config overrides…");
-    {
-        let dest = server_path.clone();
-        tokio::task::spawn_blocking(move || extract_overrides(&new_bytes, &dest))
+pub async fn prepare_modpack_update(
+    state: &Arc<AppState>,
+    instance_id: &str,
+    version_id: String,
+    installed_version_id: Option<String>,
+    job: &UpdateJob,
+) -> Result<ModpackUpdate, String> {
+    let installed = installed_pack_version(state, instance_id, installed_version_id).await?;
+    job.log("Comparing the installed and the new modpack version…");
+    let (plan, old, new) = crate::pack_update::compare(state, instance_id, &installed, &version_id).await?;
+    let staging = crate::config::data_dir().join("cache").join(format!("update-{}", instance_id));
+    let staged = crate::pack_update::stage(state, &plan, old, new, staging, job).await?;
+    Ok(ModpackUpdate { version_id, staged: Arc::new(staged) })
+}
+
+/// The recorded version, or else the one the user says is installed.
+pub async fn installed_pack_version(state: &AppState, instance_id: &str, stated: Option<String>) -> Result<String, String> {
+    let instances = state.instances.read().await;
+    let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+    let pack = inst.config.instance.pack().ok_or("MSM doesn't know which modpack this server uses")?;
+    pack.installed_version().or(stated).ok_or_else(|| "Choose the modpack version that is currently installed".to_string())
+}
+
+impl ModpackUpdate {
+    pub fn backup_label(&self) -> String {
+        let (old, new) = (&self.staged.old, &self.staged.new);
+        format!("Before updating {} from {} to {}", new.pack_name, old.version_name, new.version_name)
+    }
+
+    pub async fn install(&self, state: &Arc<AppState>, instance_id: &str, job: &Arc<UpdateJob>) -> Result<(), String> {
+        let (server_path, instance_dir) = crate::instance::paths(state, instance_id).await?;
+        let new = &self.staged.new;
+        job.log(format!("Installing {} {}…", new.pack_name, new.version_name));
+        let lock = crate::mod_mgr::read_lock(&instance_dir);
+        let (staged, server) = (self.staged.clone(), server_path.clone());
+        let plan = tokio::task::spawn_blocking(move || staged.apply(&lock, &server))
             .await
-            .map_err(|_| "Override extraction panicked".to_string())??;
-    }
+            .map_err(|e| format!("Installing the modpack's files failed: {}", e))??;
+        crate::pack_update::log_plan(&plan, job);
 
-    let loader_changed = new_loader != old_loader || new_loader_version != old_loader_version || new_mc != old_mc;
-    if let (true, Some(loader), Some(loader_version)) = (loader_changed, &new_loader, &new_loader_version) {
-        log(&format!("Installing {} {}…", crate::setup::loader_name(loader), loader_version));
-        let id = instance_id.to_string();
-        let make_log: Arc<dyn Fn(String) -> WsEvent + Send + Sync + 'static> =
-            Arc::new(move |msg| WsEvent::UpdateLog { instance_id: id.clone(), message: msg });
-        crate::setup::run_loader_installer(state, loader, &new_mc, loader_version, &server_path, make_log).await?;
-    }
+        let (old_minecraft, old_loader, old_loader_version) = {
+            let instances = state.instances.read().await;
+            let meta = &instances.get(instance_id).ok_or("The server was removed")?.config.instance;
+            (meta.minecraft_version.clone(), meta.loader.clone(), meta.loader_version.clone())
+        };
+        let is_loader_changed = new.loader != old_loader || new.loader_version != old_loader_version || new.minecraft != old_minecraft;
+        if let (true, Some(loader), Some(version)) = (is_loader_changed, &new.loader, &new.loader_version) {
+            job.log(format!("Installing {} {}…", crate::setup::loader_name(loader), version));
+            crate::setup::run_loader_installer(state, loader, &new.minecraft, version, &server_path, job.installer_log()).await?;
+        }
+        let new_java = crate::setup::java_for_change(&old_minecraft, &new.minecraft, job).await;
 
-    let new_java = if crate::java::recommended_java(&new_mc) != crate::java::recommended_java(&old_mc) {
-        Some(crate::java::pick_for_minecraft(&new_mc, log).await)
-    } else {
-        None
-    };
-
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.get_mut(instance_id) {
+        {
+            let mut instances = state.instances.write().await;
+            let inst = instances.get_mut(instance_id).ok_or("The server was removed")?;
             let meta = &mut inst.config.instance;
-            meta.minecraft_version = new_mc.clone();
-            meta.loader = new_loader.clone();
-            meta.loader_version = new_loader_version.clone();
-            meta.modrinth_version_id = Some(new_version_id.to_string());
+            meta.minecraft_version = new.minecraft.clone();
+            meta.loader = new.loader.clone();
+            meta.loader_version = new.loader_version.clone();
+            meta.set_pack_version(&self.version_id);
             if let Some(java_path) = new_java {
                 inst.config.server.java_path = java_path;
             }
             inst.config.save(&instance_dir)?;
         }
-    }
+        prune_pack_cache(&instance_dir, &self.version_id);
 
-    log("Rescanning mods…");
-    if let Err(e) = crate::mod_mgr::scan_mods(&state.http_client, &server_path, &instance_dir).await {
-        log(&format!("Mod rescan failed (the update itself succeeded): {}", e));
+        if let Err(e) = crate::mod_mgr::scan_mods(&state.http_client, &server_path, &instance_dir).await {
+            job.log(format!("⚠ The mod list couldn't be refreshed (the update itself is fine): {}", e));
+        }
+        Ok(())
     }
-    log(&format!("Updated {} to {}.", new_index.name, new_version.version_number));
-    Ok((new_mc, new_loader_version.unwrap_or_default()))
 }
 
 // ── Loader installers ──────────────────────────────────────────────────────────
@@ -658,13 +696,6 @@ pub(crate) fn check_file_name(name: &str) -> Result<(), String> {
     if is_plain { Ok(()) } else { Err(format!("Unsafe file name: {}", name)) }
 }
 
-fn sha512_of_file(path: &Path) -> Option<String> {
-    let mut file = std::fs::File::open(path).ok()?;
-    let mut hasher = Sha512::new();
-    std::io::copy(&mut file, &mut hasher).ok()?;
-    Some(hex::encode(hasher.finalize()))
-}
-
 /// Downloads pack files into `server_path`, verifying SHA-512 and skipping files that are
 /// already present with the right hash.
 async fn download_pack_files(
@@ -679,7 +710,7 @@ async fn download_pack_files(
 
         if let Some(expected) = &file.hashes.sha512 {
             let (d, e) = (dest.clone(), expected.clone());
-            let unchanged = tokio::task::spawn_blocking(move || sha512_of_file(&d).as_ref() == Some(&e))
+            let unchanged = tokio::task::spawn_blocking(move || crate::pack_update::hash_file(&d).as_ref() == Some(&e))
                 .await
                 .unwrap_or(false);
             if unchanged {
@@ -717,24 +748,6 @@ async fn download_pack_files(
         log(&format!("{} {}", progress, file.path));
     }
     Ok(())
-}
-
-/// Relative paths of the files a pack ships in its overrides folders.
-fn override_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|e| format!("Failed to open mrpack archive: {}", e))?;
-    let mut paths = Vec::new();
-    for i in 0..archive.len() {
-        let entry = archive.by_index(i).map_err(|e| format!("ZIP read error: {}", e))?;
-        if entry.is_dir() { continue; }
-        let name = entry.name().map_err(|e| format!("ZIP read error: {}", e))?;
-        if let Some(rel) = name.strip_prefix("overrides/").or_else(|| name.strip_prefix("server-overrides/"))
-            && !rel.is_empty()
-        {
-            paths.push(rel.to_string());
-        }
-    }
-    Ok(paths)
 }
 
 pub(crate) fn parse_mrpack_index(bytes: &[u8]) -> Result<PackIndex, String> {
@@ -810,7 +823,7 @@ pub(crate) fn detect_loader(deps: &HashMap<String, String>) -> (Option<String>, 
 
 #[cfg(test)]
 mod tests {
-    use super::{check_file_name, extract_overrides, override_paths, safe_pack_path};
+    use super::{check_file_name, extract_overrides, read_mrpack_release, safe_pack_path};
     use std::io::Write;
     use std::path::Path;
 
@@ -861,7 +874,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(dir.join("config/a.toml")).unwrap(), "a = 1");
         assert_eq!(std::fs::read_to_string(dir.join("config/b.toml")).unwrap(), "server");
         assert!(!dir.join("options.txt").exists() && !dir.join("modrinth.index.json").exists());
-        assert_eq!(override_paths(&bytes).unwrap(), ["config/a.toml", "config/b.toml", "config/b.toml"]);
+
+        let index = r#"{"name":"P","dependencies":{"minecraft":"1.21.1","fabric-loader":"0.16.0"},"files":[
+            {"path":"mods/a.jar","hashes":{"sha512":"aa"},"downloads":["https://cdn.modrinth.com/data/AAA/versions/1/a.jar"]},
+            {"path":"mods/client.jar","hashes":{"sha512":"bb"},"downloads":["https://x/c.jar"],"env":{"server":"unsupported"}}]}"#;
+        let path = dir.join("p.mrpack");
+        std::fs::write(&path, pack(&[
+            ("modrinth.index.json", index), ("server-overrides/config/b.toml", "server"), ("overrides/config/b.toml", "both"),
+        ])).unwrap();
+        let release = read_mrpack_release(path.clone(), "1".into()).unwrap();
+        assert_eq!(release.files.keys().collect::<Vec<_>>(), ["config/b.toml", "mods/a.jar"]);
+        assert_eq!(release.files["mods/a.jar"].project_id.as_deref(), Some("AAA"));
+        assert!(release.files["config/b.toml"].origin == super::Origin::Archive("server-overrides/config/b.toml".into()));
+        std::fs::write(&path, pack(&[("modrinth.index.json", index), ("overrides/../../evil", "x")])).unwrap();
+        assert!(read_mrpack_release(path, "1".into()).is_err());
 
         assert!(extract_overrides(&pack(&[("overrides/../../evil", "x")]), &dir).is_err());
         std::fs::remove_dir_all(&dir).unwrap();

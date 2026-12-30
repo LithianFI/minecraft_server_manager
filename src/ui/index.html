@@ -199,7 +199,7 @@
           <input id="mod-search" type="search" class="toolbar-search" placeholder="Search installed mods" aria-label="Search installed mods" oninput="renderMods()" autocomplete="off">
           <button class="btn-outline" id="btn-add-mod" onclick="openAddModModal()"><svg class="icon"><use href="#i-plus"/></svg>Add mod</button>
           <button class="btn-outline" id="btn-check-updates" onclick="doCheckUpdates()" disabled>Check updates</button>
-          <button class="btn-primary hidden" id="btn-update-all" onclick="doUpdateAll()">Update all</button>
+          <button class="btn-primary hidden" id="btn-update-all" onclick="openUpdateModal('mods')">Update all</button>
           <button class="btn-icon" id="btn-scan-mods" onclick="openModsMenu(this)" aria-label="More mod actions"><svg class="icon"><use href="#i-dots"/></svg></button>
         </div>
         <p id="mods-status-msg" class="mods-msg hidden" role="status"></p>
@@ -211,7 +211,7 @@
         <div class="toolbar">
           <button class="btn-outline" id="btn-add-datapack" onclick="openAddDatapackModal()"><svg class="icon"><use href="#i-plus"/></svg>Add datapack</button>
           <button class="btn-outline" id="btn-check-dp-updates" onclick="doCheckDatapackUpdates()" disabled>Check updates</button>
-          <button class="btn-primary hidden" id="btn-update-all-dp" onclick="doUpdateAllDatapacks()">Update all</button>
+          <button class="btn-primary hidden" id="btn-update-all-dp" onclick="openUpdateModal('datapacks')">Update all</button>
           <button class="btn-outline" id="btn-scan-datapacks" onclick="doScanDatapacks()">Scan folder</button>
         </div>
         <p id="datapacks-status-msg" class="mods-msg hidden" role="status"></p>
@@ -659,7 +659,7 @@
 <div id="update-modal-backdrop" class="modal-backdrop hidden" onclick="updateBackdropClose(event)">
   <div class="modal modal-wide" role="dialog" aria-modal="true">
     <div class="modal-header">
-      <h3>Update Server Version</h3>
+      <h3 id="update-title">Update version</h3>
       <button class="btn-close" onclick="closeUpdateModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
 
@@ -680,11 +680,9 @@
             </div>
             <div class="field">
               <label for="update-pack-version">New Modpack Version</label>
-              <select id="update-pack-version"></select>
+              <select id="update-pack-version" onchange="previewPackUpdate()"></select>
             </div>
-            <div class="update-warning">
-              MSM takes a full backup, then replaces the pack's mods and config files with the new version's. Mods you added yourself are kept; changes you made to the pack's own config files are overwritten (they're in the backup).
-            </div>
+            <div id="update-pack-preview" class="update-mods hidden"></div>
           </div>
           <div id="update-loader-section">
             <div class="field-row">
@@ -701,10 +699,33 @@
               Upgrading Minecraft converts the world, and older versions can't open it again. MSM takes a full backup first, so you can roll back.
             </div>
             <div id="update-mods" class="update-mods hidden"></div>
+            <details id="update-ftb-link" class="hidden">
+              <summary>Is this server from an FTB modpack?</summary>
+              <div class="update-ftb-body">
+                <span class="field-hint">Tell MSM which pack and version is installed, and it can update the whole pack.</span>
+                <div class="import-search-row">
+                  <input id="update-ftb-term" type="search" placeholder="Pack name" aria-label="FTB pack name" onkeydown="if (event.key === 'Enter') { event.preventDefault(); searchFtbLink() }">
+                  <button type="button" class="btn-outline" onclick="searchFtbLink()">Search</button>
+                </div>
+                <div class="field-row">
+                  <div class="field"><label for="update-ftb-pack">Pack</label><select id="update-ftb-pack" onchange="renderFtbLinkVersions()" disabled></select></div>
+                  <div class="field"><label for="update-ftb-version">Installed version</label><select id="update-ftb-version" disabled></select></div>
+                </div>
+                <button type="button" id="btn-ftb-link" class="btn-outline" onclick="saveFtbLink()" disabled>Use this pack</button>
+              </div>
+            </details>
           </div>
-          <div class="update-warning">
-            The server must be stopped before updating. Mods may require a matching loader version — verify compatibility before starting.
+          <div id="update-content-section" class="update-mods hidden"></div>
+          <div id="update-running" class="field hidden">
+            <label for="update-warning-secs">Warn players before stopping</label>
+            <select id="update-warning-secs">
+              <option value="0">Don't warn</option>
+              <option value="60" selected>1 minute</option>
+              <option value="300">5 minutes</option>
+            </select>
+            <span class="field-hint" id="update-running-note"></span>
           </div>
+          <div class="field-hint">MSM takes a full backup and test-starts the server afterwards. If the server doesn't start, the update is undone.</div>
           <div id="update-error" class="error-msg hidden"></div>
         </div>
         <div class="modal-footer">
@@ -719,7 +740,8 @@
       <div id="update-log-output" class="setup-log"></div>
       <div class="modal-footer">
         <span id="update-progress-msg" class="setup-progress-msg"></span>
-        <button id="btn-update-close" class="btn-outline hidden" onclick="closeUpdateModal()">Close</button>
+        <button id="btn-update-cancel" class="btn-outline hidden" onclick="cancelUpdate()">Cancel update</button>
+        <button id="btn-update-close" class="btn-outline" onclick="closeUpdateModal()">Close</button>
       </div>
     </div>
   </div>

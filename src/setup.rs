@@ -5,7 +5,8 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use crate::state::{AppState, InstanceStatus, WsEvent};
+use crate::state::{AppState, WsEvent};
+use crate::update::{try_start, TestStart, UpdateJob};
 
 // ── Shared installer core ──────────────────────────────────────────────────────
 
@@ -299,262 +300,142 @@ pub async fn plan_mods_for_version(
     crate::mod_mgr::plan_version_change(&state.http_client, &lock, minecraft_version, &loader).await
 }
 
-pub async fn update_server_version(
-    state: Arc<AppState>,
-    instance_id: String,
+/// A loader or Minecraft update, with the mods it needs downloaded.
+pub struct VersionUpdate {
+    minecraft_version: String,
+    loader: String,
+    loader_version: String,
+    old_minecraft: String,
+    old_loader_version: Option<String>,
+    /// Only for a new Minecraft version
+    mods: Option<(crate::mod_mgr::VersionChangePlan, Vec<crate::mod_mgr::Download>)>,
+}
+
+pub async fn prepare_version_update(
+    state: &AppState,
+    instance_id: &str,
     minecraft_version: String,
     loader_version: String,
-) {
-    let send_log = |msg: String| {
-        let _ = state.log_tx.send(WsEvent::UpdateLog {
-            instance_id: instance_id.clone(),
-            message: msg,
-        });
-    };
-    let send_fail = |error: String| {
-        let _ = state.log_tx.send(WsEvent::UpdateFailed {
-            instance_id: instance_id.clone(),
-            error,
-        });
-    };
-
-    // Validate: must be stopped
-    let files = match crate::instance::lock_files(&state, &instance_id).await {
-        Ok(guard) => guard,
-        Err(e) => { send_fail(e); return; }
-    };
-    let (server_path, instance_dir, loader, old_mc, old_loader_version) = {
+    job: &UpdateJob,
+) -> Result<VersionUpdate, String> {
+    let (loader, old_minecraft, old_loader_version) = {
         let instances = state.instances.read().await;
-        let inst = match instances.get(&instance_id) {
-            Some(i) => i,
-            None => { send_fail(format!("Instance '{}' not found", instance_id)); return; }
-        };
-        if !matches!(inst.status, InstanceStatus::Stopped | InstanceStatus::Crashed) {
-            send_fail("Server must be stopped before updating.".to_string());
-            return;
-        }
-        (
-            inst.config.server.path.clone(),
-            inst.instance_dir.clone(),
-            inst.config.instance.loader.clone().unwrap_or_default(),
-            inst.config.instance.minecraft_version.clone(),
-            inst.config.instance.loader_version.clone(),
-        )
+        let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+        let meta = &inst.config.instance;
+        (meta.loader.clone().unwrap_or_default(), meta.minecraft_version.clone(), meta.loader_version.clone())
     };
-
-    if version_key(&minecraft_version) < version_key(&old_mc) {
-        send_fail(format!("Minecraft can't be downgraded ({} → {}): worlds don't load in older versions.", old_mc, minecraft_version));
-        return;
+    if version_key(&minecraft_version) < version_key(&old_minecraft) {
+        return Err(format!("Minecraft can't be downgraded ({} → {}): worlds don't load in older versions.", old_minecraft, minecraft_version));
     }
 
-    // A new Minecraft version needs matching mods. Download them all before changing
-    // anything, so a failed download leaves the server as it was.
-    let mut mod_changes = None;
-    if minecraft_version != old_mc {
-        send_log(format!("Checking mods for Minecraft {}…", minecraft_version));
-        let plan = match plan_mods_for_version(&state, &instance_id, &minecraft_version).await {
-            Ok(plan) => plan,
-            Err(e) => { send_fail(format!("Couldn't check mods, update cancelled: {}", e)); return; }
-        };
-        let mut downloads = Vec::new();
-        let libraries = plan.dependencies.iter().map(|d| &d.file);
-        for update in plan.updates.iter().chain(libraries) {
-            send_log(format!("Downloading {} {}…", update.name, update.latest_version_number));
-            match crate::mod_mgr::download_update(&state.http_client, update).await {
-                Ok(bytes) => downloads.push((update.clone(), bytes)),
-                Err(e) => { send_fail(format!("{}, update cancelled", e)); return; }
-            }
+    // A new Minecraft version needs matching mods
+    let mut mods = None;
+    if minecraft_version != old_minecraft {
+        job.log(format!("Checking mods for Minecraft {}…", minecraft_version));
+        let plan = plan_mods_for_version(state, instance_id, &minecraft_version).await.map_err(|e| format!("Couldn't check mods: {}", e))?;
+        let wanted = plan.updates.iter().chain(plan.dependencies.iter().map(|d| &d.file));
+        let downloads = crate::mod_mgr::download_all(&state.http_client, wanted, job).await?;
+        mods = Some((plan, downloads));
+    }
+    Ok(VersionUpdate { minecraft_version, loader, loader_version, old_minecraft, old_loader_version, mods })
+}
+
+impl VersionUpdate {
+    pub fn backup_label(&self) -> String {
+        format!("Before updating to {} {} (MC {})", loader_name(&self.loader), self.loader_version, self.minecraft_version)
+    }
+
+    pub async fn install(&self, state: &Arc<AppState>, instance_id: &str, job: &Arc<UpdateJob>) -> Result<(), String> {
+        let (server_path, instance_dir) = crate::instance::paths(state, instance_id).await?;
+        job.log(format!("Installing {} {}…", loader_name(&self.loader), self.loader_version));
+        run_loader_installer(state, &self.loader, &self.minecraft_version, &self.loader_version, &server_path, job.installer_log()).await?;
+
+        if let Some((plan, downloads)) = &self.mods {
+            self.install_mods(plan, downloads, &server_path, &instance_dir, job).await?;
         }
-        mod_changes = Some((plan, downloads));
-    }
 
-    // Full backup first, so the update (loader files, and the world if Minecraft changes)
-    // can be rolled back from the Backups tab
-    send_log("Taking a full backup before changing anything…".to_string());
-    let label = format!("Before updating to {} {} (MC {})", loader_name(&loader), loader_version, minecraft_version);
-    match crate::backup::do_create_update_backup(&state, &instance_id, label).await {
-        Ok(info) => send_log(format!("Backup saved: {} — roll back from the Backups tab if the update misbehaves", info.filename)),
-        Err(e) => { send_fail(format!("Backup failed, update cancelled: {}", e)); return; }
-    }
-
-    let id_clone = instance_id.clone();
-    let make_log: Arc<dyn Fn(String) -> WsEvent + Send + Sync + 'static> =
-        Arc::new(move |msg| WsEvent::UpdateLog { instance_id: id_clone.clone(), message: msg });
-
-    send_log(format!("Installing {} {}…", loader_name(&loader), loader_version));
-    if let Err(e) = run_loader_installer(&state, &loader, &minecraft_version, &loader_version, &server_path, make_log.clone()).await {
-        send_fail(e);
-        return;
-    }
-
-    if let Some((plan, downloads)) = mod_changes {
-        let mut lock = crate::mod_mgr::read_lock(&instance_dir);
-        for (update, bytes) in &downloads {
-            if let Err(e) = crate::mod_mgr::install_update(bytes, update, &server_path, &mut lock).await {
-                let _ = crate::mod_mgr::write_lock(&instance_dir, &lock);
-                send_fail(format!("{} — roll back from the Backups tab", e));
-                return;
-            }
-            match plan.dependencies.iter().find(|d| d.file.project_id == update.project_id) {
-                Some(d) => send_log(format!("Added {} {} (required by {})", update.name, update.latest_version_number, d.required_by)),
-                None => send_log(format!("Updated {} to {}", update.name, update.latest_version_number)),
-            }
+        let new_java = java_for_change(&self.old_minecraft, &self.minecraft_version, job).await;
+        let mut instances = state.instances.write().await;
+        let Some(inst) = instances.get_mut(instance_id) else { return Err(format!("Instance '{}' not found", instance_id)) };
+        inst.config.instance.minecraft_version = self.minecraft_version.clone();
+        inst.config.instance.loader_version = Some(self.loader_version.clone());
+        if let Some(java_path) = new_java {
+            inst.config.server.java_path = java_path;
         }
-        if let Err(e) = crate::mod_mgr::write_lock(&instance_dir, &lock) {
-            send_fail(e);
-            return;
-        }
+        inst.config.save(&instance_dir)
+    }
+
+    async fn install_mods(
+        &self,
+        plan: &crate::mod_mgr::VersionChangePlan,
+        downloads: &[crate::mod_mgr::Download],
+        server_path: &Path,
+        instance_dir: &Path,
+        job: &UpdateJob,
+    ) -> Result<(), String> {
+        crate::mod_mgr::install_all(downloads, &plan.dependencies, server_path, instance_dir, job).await?;
         for missing in &plan.missing {
             let entry = &missing.entry;
             let reason = match &missing.needs {
-                Some(library) => format!("it requires {}, which has no version for Minecraft {} yet", library, minecraft_version),
-                None => format!("no version for Minecraft {} yet", minecraft_version),
+                Some(library) => format!("it requires {}, which has no version for Minecraft {} yet", library, self.minecraft_version),
+                None => format!("no version for Minecraft {} yet", self.minecraft_version),
             };
-            match crate::mod_mgr::set_mod_enabled(&server_path, &instance_dir, &entry.filename, false) {
-                Ok(_) => send_log(format!("⚠ Disabled {}: {}", entry.name, reason)),
-                Err(e) => { send_fail(format!("{} — roll back from the Backups tab", e)); return; }
-            }
+            crate::mod_mgr::set_mod_enabled(server_path, instance_dir, &entry.filename, false)?;
+            job.log(format!("⚠ Disabled {}: {}", entry.name, reason));
         }
         for name in &plan.unknown {
-            send_log(format!("⚠ {} isn't on Modrinth, so it was left as is — check it supports Minecraft {}", name, minecraft_version));
+            job.log(format!("⚠ {} isn't on Modrinth, so it was left as is — check it supports Minecraft {}", name, self.minecraft_version));
         }
+        Ok(())
     }
 
-    // Newer Minecraft versions can need a newer Java
-    let new_java = if crate::java::recommended_java(&minecraft_version) != crate::java::recommended_java(&old_mc) {
-        Some(crate::java::pick_for_minecraft(&minecraft_version, |msg| send_log(msg.to_string())).await)
-    } else {
-        None
-    };
-
-    // Update in-memory state and msm.toml
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.get_mut(&instance_id) {
-            inst.config.instance.minecraft_version = minecraft_version.clone();
-            inst.config.instance.loader_version = Some(loader_version.clone());
-            if let Some(java_path) = new_java {
-                inst.config.server.java_path = java_path;
+    /// Test-starts the server. If it crashes, reinstalls older builds of the loader for the same
+    /// Minecraft version until one starts: beta loader builds can break mods without any version
+    /// range saying so.
+    pub async fn test_start(&self, state: &Arc<AppState>, instance_id: &str, job: &Arc<UpdateJob>) -> Result<TestStart, String> {
+        let name = loader_name(&self.loader);
+        let (server_path, instance_dir) = crate::instance::paths(state, instance_id).await?;
+        let fallbacks = match list_versions(&state.http_client, &self.loader).await {
+            Ok(versions) => step_back_candidates(&versions, &self.minecraft_version, &self.loader_version, self.old_loader_version.as_deref()),
+            Err(e) => {
+                job.log(format!("⚠ Couldn't list older {} builds, so only {} will be tried: {}", name, self.loader_version, e));
+                Vec::new()
             }
+        };
 
-            if let Err(e) = inst.config.save(&instance_dir) {
-                send_fail(e);
-                return;
+        let mut current = &self.loader_version;
+        let mut older = fallbacks.iter().enumerate();
+        loop {
+            job.log(format!("Test-starting the server on {} {}…", name, current));
+            match try_start(state, instance_id, job).await {
+                Ok(result) => return Ok(result),
+                Err(crash) => job.log(format!("✗ Crashed on {} {}: {}", name, current, crash)),
             }
+            let Some((i, next)) = older.next() else {
+                return Err(match fallbacks.last() {
+                    Some(oldest) => format!("The server didn't start on {} {} or the {} builds before it (down to {})", name, self.loader_version, fallbacks.len(), oldest),
+                    None => format!("The server didn't start on {} {}", name, self.loader_version),
+                });
+            };
+            job.log(format!("Trying the previous build, {} {} ({}/{})…", name, next, i + 1, fallbacks.len()));
+            run_loader_installer(state, &self.loader, &self.minecraft_version, next, &server_path, job.installer_log()).await?;
+            save_loader_version(state, instance_id, &instance_dir, next).await?;
+            current = next;
         }
     }
+}
 
-    let loader_version = match test_start(
-        &state, &instance_id, &loader, &minecraft_version, loader_version,
-        old_loader_version.as_deref(), &server_path, &instance_dir, make_log,
-    ).await {
-        Ok(v) => v,
-        Err(e) => { send_fail(e); return; }
-    };
-
-    send_log(format!("Updated to {} {} (MC {}).", loader_name(&loader), loader_version, minecraft_version));
-    drop(files);
-    let _ = state.log_tx.send(WsEvent::UpdateDone {
-        instance_id: instance_id.clone(),
-        minecraft_version,
-        loader_version,
-    });
-    crate::distribution::announce_update(&state, &instance_id).await;
+/// The Java to switch to when a Minecraft update needs another one. `Some(None)` is the
+/// system's default Java.
+pub(crate) async fn java_for_change(old_minecraft: &str, new_minecraft: &str, job: &UpdateJob) -> Option<Option<String>> {
+    if crate::java::recommended_java(new_minecraft) == crate::java::recommended_java(old_minecraft) {
+        return None;
+    }
+    Some(crate::java::pick_for_minecraft(new_minecraft, |msg| job.log(msg)).await)
 }
 
 /// How many older loader builds to try when the server doesn't start after an update.
 const MAX_STEP_BACK: usize = 8;
-
-/// Starts the server once after an update to check it boots. If it crashes, reinstalls
-/// older builds of the loader for the same Minecraft version until one starts: beta loader
-/// builds can break mods without any version range saying so. Returns the build installed.
-#[allow(clippy::too_many_arguments)]
-async fn test_start(
-    state: &Arc<AppState>,
-    instance_id: &str,
-    loader: &str,
-    minecraft_version: &str,
-    loader_version: String,
-    old_loader_version: Option<&str>,
-    server_path: &Path,
-    instance_dir: &Path,
-    make_log: Arc<dyn Fn(String) -> WsEvent + Send + Sync + 'static>,
-) -> Result<String, String> {
-    set_test_starting(state, instance_id, true).await;
-    let result = step_back_until_started(
-        state, instance_id, loader, minecraft_version, loader_version,
-        old_loader_version, server_path, instance_dir, make_log,
-    ).await;
-    set_test_starting(state, instance_id, false).await;
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn step_back_until_started(
-    state: &Arc<AppState>,
-    instance_id: &str,
-    loader: &str,
-    minecraft_version: &str,
-    loader_version: String,
-    old_loader_version: Option<&str>,
-    server_path: &Path,
-    instance_dir: &Path,
-    make_log: Arc<dyn Fn(String) -> WsEvent + Send + Sync + 'static>,
-) -> Result<String, String> {
-    let send_log = |msg: String| { let _ = state.log_tx.send(make_log(msg)); };
-    let name = loader_name(loader);
-
-    let fallbacks = match list_versions(&state.http_client, loader).await {
-        Ok(versions) => step_back_candidates(&versions, minecraft_version, &loader_version, old_loader_version),
-        Err(e) => {
-            send_log(format!("⚠ Couldn't list older {} builds, so only {} will be tried: {}", name, loader_version, e));
-            Vec::new()
-        }
-    };
-
-    let requested = loader_version.clone();
-    let mut current = loader_version;
-    let mut tried = 0;
-    loop {
-        send_log(format!("Test-starting the server on {} {}…", name, current));
-        if let Err(e) = crate::instance::start_during_update(state.clone(), instance_id).await {
-            send_log(format!("⚠ Skipped the test start: {}", e));
-            return Ok(current);
-        }
-        match wait_for_boot(state, instance_id).await {
-            Boot::Started => {
-                send_log(format!("✓ Server started on {} {}. Stopping it again…", name, current));
-                let _ = crate::instance::stop_instance(state.clone(), instance_id).await;
-                if !crate::instance::wait_until_stopped(state, instance_id).await {
-                    send_log("⚠ The server is taking a long time to stop.".to_string());
-                }
-                return Ok(current);
-            }
-            Boot::Stopped => {
-                send_log("Test start interrupted: the server was stopped.".to_string());
-                return Ok(current);
-            }
-            Boot::Crashed(summary) => {
-                send_log(format!("✗ Crashed on {} {}: {}", name, current, describe_crash(summary.as_ref())));
-                let Some(next) = fallbacks.get(tried) else {
-                    let what = match fallbacks.last() {
-                        Some(oldest) => format!("{} {} or the {} builds before it (down to {})", name, requested, fallbacks.len(), oldest),
-                        None => format!("{} {}", name, requested),
-                    };
-                    return Err(format!(
-                        "The server didn't start on {}. Roll back with the \"Before updating\" backup in the Backups tab.",
-                        what
-                    ));
-                };
-                tried += 1;
-                send_log(format!("Trying the previous build, {} {} ({}/{})…", name, next, tried, fallbacks.len()));
-                run_loader_installer(state, loader, minecraft_version, next, server_path, make_log.clone()).await?;
-                save_loader_version(state, instance_id, instance_dir, next).await?;
-                current = next.clone();
-            }
-        }
-    }
-}
 
 /// Builds to fall back on when `requested` doesn't start, newest first: older builds for the
 /// same Minecraft version, down to the one the server was on before the update.
@@ -575,39 +456,6 @@ fn step_back_candidates(
         }
     }
     out
-}
-
-enum Boot {
-    Started,
-    Crashed(Option<crate::crash::CrashSummary>),
-    Stopped,
-}
-
-async fn wait_for_boot(state: &AppState, instance_id: &str) -> Boot {
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let instances = state.instances.read().await;
-        let Some(inst) = instances.get(instance_id) else { return Boot::Stopped };
-        match inst.status {
-            InstanceStatus::Starting => {}
-            InstanceStatus::Running => return Boot::Started,
-            InstanceStatus::Crashed => return Boot::Crashed(inst.last_crash.clone()),
-            InstanceStatus::Stopping | InstanceStatus::Stopped => return Boot::Stopped,
-        }
-    }
-}
-
-fn describe_crash(summary: Option<&crate::crash::CrashSummary>) -> String {
-    let parts: Vec<&str> = summary
-        .map(|s| [&s.description, &s.exception, &s.suspected_mods].into_iter().flatten().map(String::as_str).collect())
-        .unwrap_or_default();
-    if parts.is_empty() { "no details in the log".to_string() } else { parts.join(" · ") }
-}
-
-async fn set_test_starting(state: &AppState, instance_id: &str, on: bool) {
-    if let Some(inst) = state.instances.write().await.get_mut(instance_id) {
-        inst.test_starting = on;
-    }
 }
 
 async fn save_loader_version(state: &AppState, instance_id: &str, instance_dir: &Path, version: &str) -> Result<(), String> {

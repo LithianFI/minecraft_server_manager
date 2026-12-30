@@ -77,7 +77,7 @@ fn countdown_due<Tz: TimeZone>(
 async fn count_down_and_restart(state: Arc<AppState>, instance_id: String, schedule: String, restart_at: DateTime<Local>) {
     // Rounded up, so a 300 s warning noticed a moment late still announces "5 minutes"
     let remaining_ms = (restart_at - Local::now()).num_milliseconds().max(0) as u64;
-    send_countdown(&state, &instance_id, remaining_ms.div_ceil(1000)).await;
+    send_countdown(&state, &instance_id, remaining_ms.div_ceil(1000), "Server restarting").await;
     // Stopping now would spoil a backup that is being made
     crate::backup::wait_for_backup(&state, &instance_id).await;
 
@@ -92,8 +92,8 @@ async fn count_down_and_restart(state: Arc<AppState>, instance_id: String, sched
 }
 
 /// Sleeps through countdown milestones, sending in-game warnings via `say`.
-/// Called with `total_secs` = seconds remaining until restart.
-async fn send_countdown(state: &AppState, instance_id: &str, total_secs: u64) {
+/// `total_secs` is the time left until `what` happens, e.g. "Server restarting".
+pub async fn send_countdown(state: &AppState, instance_id: &str, total_secs: u64, what: &str) {
     // (seconds_before_restart, human label) — descending order
     const MILESTONES: &[(u64, &str)] = &[
         (300, "5 minutes"),
@@ -111,7 +111,7 @@ async fn send_countdown(state: &AppState, instance_id: &str, total_secs: u64) {
         let fire_at = total_secs - secs_before; // seconds from start
         tokio::time::sleep(Duration::from_secs(fire_at - slept)).await;
         slept = fire_at;
-        say(state, instance_id, &format!("Server restarting in {}.", label)).await;
+        say(state, instance_id, &format!("{} in {}.", what, label)).await;
     }
 
     // Sleep to T-0
@@ -121,7 +121,7 @@ async fn send_countdown(state: &AppState, instance_id: &str, total_secs: u64) {
     }
 }
 
-async fn say(state: &AppState, instance_id: &str, message: &str) {
+pub async fn say(state: &AppState, instance_id: &str, message: &str) {
     let processes = state.processes.lock().await;
     if let Some(handle) = processes.get(instance_id) {
         let _ = handle.stdin_tx.send(format!("say {}", message));

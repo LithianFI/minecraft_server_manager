@@ -344,9 +344,11 @@ dialog::backdrop, .modal-backdrop, .wl-overlay { background: rgba(0,0,0,.65); }
 .setup-log-line { white-space: pre-wrap; overflow-wrap: anywhere; }
 .setup-log-error { color: var(--red); }
 .setup-progress-msg { margin-right: auto; color: var(--text-dim); font-size: 15px; }
+/* Wraps its own text instead of pushing the buttons onto a second line. */
+#update-progress-msg { flex: 1 1 180px; }
 
 #ftb-selected:not(.hidden), #add-mod-selected:not(.hidden), #add-dp-selected:not(.hidden),
-#update-pack-section:not(.hidden), #update-loader-section:not(.hidden) { display: flex; flex-direction: column; gap: 16px; }
+#update-pack-section:not(.hidden), #update-loader-section:not(.hidden), .update-ftb-body { display: flex; flex-direction: column; gap: 16px; }
 .import-search-row { display: flex; gap: 8px; }
 .import-search-row input { flex: 1; }
 .import-port-field { flex: 0 0 110px; }
@@ -379,7 +381,11 @@ dialog::backdrop, .modal-backdrop, .wl-overlay { background: rgba(0,0,0,.65); }
 .update-mods li.bad::before { content: '✕'; color: var(--amber); }
 .update-mods li.unknown::before { content: '?'; color: var(--text-muted); }
 .update-mods li.new::before { content: '+'; color: var(--green); }
-.update-mods-detail { color: var(--text-dim); }
+.update-mods-detail { color: var(--text-dim); overflow-wrap: anywhere; text-align: right; }
+.update-mods li.pick { padding-left: 14px; }
+.update-mods li.pick label { display: flex; flex: 1; align-items: center; gap: 10px; font-weight: 400; cursor: pointer; }
+#update-ftb-link summary { color: var(--text-dim); cursor: pointer; }
+.update-ftb-body { padding-top: 12px; }
 .update-mods li.bad .update-mods-detail { color: var(--amber); }
 
 /* Share with players */

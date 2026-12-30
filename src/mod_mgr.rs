@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::state::AppState;
+use crate::update::UpdateJob;
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -29,7 +30,7 @@ impl ModEntry {
     }
 }
 
-const DISABLED_SUFFIX: &str = ".disabled";
+pub const DISABLED_SUFFIX: &str = ".disabled";
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ModLock {
@@ -770,10 +771,18 @@ pub fn remove_mod(server_path: &Path, instance_dir: &Path, filename: &str) -> Re
     Ok(lock)
 }
 
-/// Updates one mod, or every mod with a newer version when `project_id` is None. The server
-/// must be stopped: replacing a jar it has loaded can crash it.
-pub async fn update_mods(state: &AppState, instance_id: &str, project_id: Option<&str>) -> Result<(), String> {
-    let _files = crate::instance::lock_files(state, instance_id).await?;
+/// A new version of a mod with its downloaded jar.
+pub type Download = (ModUpdate, Vec<u8>);
+
+/// Updates for some of the server's mods, with the libraries they newly require.
+pub struct ModsUpdate {
+    downloads: Vec<Download>,
+    dependencies: Vec<NewDependency>,
+    count: usize,
+}
+
+/// Downloads the newest versions of the chosen mods, without touching the server.
+pub async fn prepare_updates(state: &AppState, instance_id: &str, project_ids: &[String], job: &UpdateJob) -> Result<ModsUpdate, String> {
     let (instance_dir, minecraft_version, loader) = {
         let instances = state.instances.read().await;
         let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
@@ -784,42 +793,100 @@ pub async fn update_mods(state: &AppState, instance_id: &str, project_id: Option
             meta.loader.clone().unwrap_or_else(|| "neoforge".to_string()),
         )
     };
-    let mut updates = check_updates(&state.http_client, &read_lock(&instance_dir), &minecraft_version, &loader).await?;
-    if let Some(project_id) = project_id {
-        updates.retain(|u| u.project_id == project_id);
-        if updates.is_empty() {
-            return Err("No update available for this mod".to_string());
+    let client = &state.http_client;
+    job.log("Checking which versions fit the server…");
+    let lock = read_lock(&instance_dir);
+    let chosen: Vec<&ModEntry> = lock.mods.iter()
+        .filter(|m| m.on_modrinth() && !m.disabled && project_ids.contains(&m.modrinth_project_id))
+        .collect();
+    let latest = latest_versions(client, &chosen, &minecraft_version, &loader).await?;
+    let mut updates = Vec::new();
+    let mut new_versions = Vec::new();
+    for entry in chosen {
+        if let Some(version) = latest.get(&entry.sha512)
+            && let Some(update) = to_update(entry, version)
+        {
+            new_versions.push((entry.name.clone(), version));
+            updates.push(update);
         }
     }
-    install_updates(state, instance_id, &updates).await
+
+    let (mut dependencies, unavailable) = resolve_dependencies(client, &lock, new_versions, &minecraft_version, &loader).await?;
+    for (name, library) in &unavailable {
+        job.log(format!("⚠ Skipping {}: the new version requires {}, which has no version for Minecraft {}", name, library, minecraft_version));
+        updates.retain(|u| u.name != *name);
+    }
+    dependencies.retain(|d| updates.iter().any(|u| u.name == d.required_by));
+    if updates.is_empty() {
+        return Err("There's nothing to update.".to_string());
+    }
+    let count = updates.len();
+    let downloads = download_all(client, updates.iter().chain(dependencies.iter().map(|d| &d.file)), job).await?;
+    Ok(ModsUpdate { downloads, dependencies, count })
 }
 
-/// Downloads everything before touching the server, so a failed download changes nothing, and
-/// backs the server up before installing. The caller holds the file lock.
-async fn install_updates(state: &AppState, instance_id: &str, updates: &[ModUpdate]) -> Result<(), String> {
-    if updates.is_empty() {
-        return Ok(());
+impl ModsUpdate {
+    pub fn backup_label(&self) -> String {
+        match (self.count, self.downloads.first()) {
+            (1, Some((update, _))) => format!("Before updating {} to {}", update.name, update.latest_version_number),
+            (count, _) => format!("Before updating {} mods", count),
+        }
     }
-    let mut downloads = Vec::with_capacity(updates.len());
-    for update in updates {
-        downloads.push((update, download_update(&state.http_client, update).await?));
-    }
-    crate::backup::ensure_content_backup(state, instance_id).await?;
 
-    let (server_path, instance_dir) = {
-        let instances = state.instances.read().await;
-        let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
-        (inst.config.server.path.clone(), inst.instance_dir.clone())
-    };
-    let mut lock = read_lock(&instance_dir);
+    pub async fn install(&self, state: &AppState, instance_id: &str, job: &UpdateJob) -> Result<(), String> {
+        let (server_path, instance_dir) = crate::instance::paths(state, instance_id).await?;
+        install_all(&self.downloads, &self.dependencies, &server_path, &instance_dir, job).await
+    }
+}
+
+pub async fn download_all(client: &reqwest::Client, updates: impl Iterator<Item = &ModUpdate>, job: &UpdateJob) -> Result<Vec<Download>, String> {
+    let mut downloads = Vec::new();
+    for update in updates {
+        job.log(format!("Downloading {} {}…", update.name, update.latest_version_number));
+        downloads.push((update.clone(), download_update(client, update).await?));
+    }
+    Ok(downloads)
+}
+
+pub async fn install_all(
+    downloads: &[Download],
+    dependencies: &[NewDependency],
+    server_path: &Path,
+    instance_dir: &Path,
+    job: &UpdateJob,
+) -> Result<(), String> {
+    let mut lock = read_lock(instance_dir);
     for (update, bytes) in downloads {
-        install_update(&bytes, update, &server_path, &mut lock)
-            .await
-            .map_err(|e| format!("{} — roll back from the Backups page", e))?;
+        install_update(bytes, update, server_path, &mut lock).await?;
         // After every mod, so the list stays right if a later one fails
-        write_lock(&instance_dir, &lock)?;
+        write_lock(instance_dir, &lock)?;
+        match dependencies.iter().find(|d| d.file.project_id == update.project_id) {
+            Some(d) => job.log(format!("Added {} {} (required by {})", update.name, update.latest_version_number, d.required_by)),
+            None => job.log(format!("Updated {} to {}", update.name, update.latest_version_number)),
+        }
     }
     Ok(())
+}
+
+/// The Modrinth project of each file Modrinth knows, by sha512.
+pub async fn projects_by_hash(client: &reqwest::Client, hashes: &[String]) -> Result<HashMap<String, String>, String> {
+    if hashes.is_empty() {
+        return Ok(HashMap::new());
+    }
+    #[derive(Deserialize)]
+    struct Version { project_id: String }
+    let versions: HashMap<String, Version> = client
+        .post(format!("{}/version_files", MODRINTH))
+        .header("User-Agent", UA)
+        .json(&serde_json::json!({ "hashes": hashes, "algorithm": "sha512" }))
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Modrinth request failed: {}", e))?
+        .json()
+        .await
+        .map_err(|e| format!("Modrinth parse error: {}", e))?;
+    Ok(versions.into_iter().map(|(hash, v)| (hash, v.project_id)).collect())
 }
 
 /// Downloads the update's jar and checks its hash, without touching the server.
@@ -911,64 +978,39 @@ pub async fn install_update(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::backup::{list_backups, tests::instance};
+    use crate::backup::tests::instance;
 
-    /// Serves `new <name>` at /<name>; anything else is a 404 page.
-    async fn file_server() -> String {
-        let app = axum::Router::new().route("/good/{name}", axum::routing::get(
-            |axum::extract::Path(name): axum::extract::Path<String>| async move { format!("new {name}") },
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url
+    pub(crate) fn lock_with(name: &str) -> ModLock {
+        ModLock { mods: vec![ModEntry {
+            name: name.into(), modrinth_project_id: name.into(), modrinth_version_id: "1".into(),
+            version_number: "1".into(), filename: format!("{name}-1.jar"), sha512: String::new(), disabled: false,
+        }] }
     }
 
-    fn update(base: &str, name: &str) -> ModUpdate {
+    fn update(name: &str, url: &str, content: &str) -> ModUpdate {
         ModUpdate {
-            project_id: name.into(),
-            name: name.into(),
-            installed_version_id: "1".into(),
-            installed_version_number: "1".into(),
-            latest_version_id: "2".into(),
-            latest_version_number: "2".into(),
-            download_url: format!("{base}/{name}"),
-            filename: format!("{name}-2.jar"),
-            sha512: hex::encode(Sha512::digest(format!("new {name}"))),
+            project_id: name.into(), name: name.into(), installed_version_id: "1".into(), installed_version_number: "1".into(),
+            latest_version_id: "2".into(), latest_version_number: "2".into(), download_url: url.into(),
+            filename: format!("{name}-2.jar"), sha512: hex::encode(Sha512::digest(content)),
         }
+    }
+
+    pub(crate) fn mods_update(name: &str, content: &str) -> ModsUpdate {
+        ModsUpdate { downloads: vec![(update(name, "", content), content.into())], dependencies: vec![], count: 1 }
     }
 
     #[tokio::test]
-    async fn updates_are_all_downloaded_and_backed_up_before_installing() {
-        let (state, server, meta, _guard) = instance("mods").await;
-        let dir = server.join("mods");
-        fs::create_dir_all(&dir).unwrap();
-        let mut lock = ModLock::default();
-        for name in ["x", "y"] {
-            fs::write(dir.join(format!("{name}-1.jar")), "old").unwrap();
-            lock.mods.push(ModEntry {
-                name: name.into(), modrinth_project_id: name.into(), modrinth_version_id: "1".into(),
-                version_number: "1".into(), filename: format!("{name}-1.jar"), sha512: String::new(), disabled: false,
-            });
-        }
-        write_lock(&meta, &lock).unwrap();
-        let base = file_server().await;
-        let good = format!("{base}/good");
-
-        let failed = install_updates(&state, "a", &[update(&good, "x"), update(&format!("{base}/missing"), "y")]).await;
-        assert!(failed.is_err());
-        assert!(dir.join("x-1.jar").exists() && !dir.join("x-2.jar").exists(), "a failed download changes nothing");
-        assert!(list_backups("a").is_empty());
-
-        install_updates(&state, "a", &[update(&good, "x")]).await.unwrap();
-        install_updates(&state, "a", &[update(&good, "y")]).await.unwrap();
-        assert!(dir.join("y-2.jar").exists() && !dir.join("y-1.jar").exists());
-        assert!(read_lock(&meta).mods.iter().all(|e| e.version_number == "2"));
-        assert_eq!(list_backups("a").len(), 1, "one backup until the server runs again");
-
-        state.instances.write().await.get_mut("a").unwrap().status = crate::state::InstanceStatus::Running;
-        assert!(update_mods(&state, "a", None).await.is_err(), "only while stopped");
+    async fn a_missing_or_damaged_download_fails() {
+        let app = axum::Router::new().route("/good", axum::routing::get(|| async { "new" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (state, ..) = instance("downloads").await;
+        let get = async |path: &str, content: &str| download_update(&state.http_client, &update("m", &format!("{base}/{path}"), content)).await;
+        assert_eq!(get("good", "new").await.unwrap(), b"new");
+        assert!(get("good", "something else").await.is_err());
+        assert!(get("missing", "new").await.is_err());
     }
 }

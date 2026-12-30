@@ -46,6 +46,8 @@ struct SettingsSnapshot {
     loader: Option<String>,
     loader_version: Option<String>,
     modrinth_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ftb_pack: Option<crate::config::FtbPack>,
     java_path: Option<String>,
 }
 
@@ -149,29 +151,7 @@ pub async fn do_create_backup(state: &AppState, instance_id: &str) -> Result<Bac
 /// every server file plus the instance's version/loader/Java settings. Pinned backups are kept
 /// out of the normal rotation (the newest few are kept). The caller holds the file lock.
 pub async fn do_create_update_backup(state: &AppState, instance_id: &str, label: String) -> Result<BackupInfo, String> {
-    let info = create_pinned_backup(state, instance_id, BackupKind::Pinned { label, world_only: false, protect: None }).await?;
-    // Later mod updates need a backup that includes what this update changes
-    if let Some(inst) = state.instances.write().await.get_mut(instance_id) {
-        inst.content_backup = None;
-    }
-    Ok(info)
-}
-
-/// The backup to roll back to after mod or datapack updates. One is enough until the server
-/// runs again; one per updated mod would push out the older pinned backups. The caller holds
-/// the file lock.
-pub async fn ensure_content_backup(state: &AppState, instance_id: &str) -> Result<(), String> {
-    let existing = state.instances.read().await.get(instance_id).and_then(|i| i.content_backup.clone());
-    if existing.is_some_and(|filename| backup_path(instance_id, &filename).is_ok()) {
-        return Ok(());
-    }
-    let info = do_create_update_backup(state, instance_id, "Before updating mods and datapacks".to_string())
-        .await
-        .map_err(|e| format!("Backup failed, update cancelled: {}", e))?;
-    if let Some(inst) = state.instances.write().await.get_mut(instance_id) {
-        inst.content_backup = Some(info.filename);
-    }
-    Ok(())
+    create_pinned_backup(state, instance_id, BackupKind::Pinned { label, world_only: false, protect: None }).await
 }
 
 /// Waits until no backup of the server is being made.
@@ -259,6 +239,7 @@ async fn plan_backup(state: &AppState, instance_id: &str, kind: &BackupKind) -> 
             loader: meta.loader.clone(),
             loader_version: meta.loader_version.clone(),
             modrinth_version_id: meta.modrinth_version_id.clone(),
+            ftb_pack: meta.ftb_pack.clone(),
             java_path: inst.config.server.java_path.clone(),
         },
         mods: mod_mgr::has_lock(dir).then(|| mod_mgr::read_lock(dir)),
@@ -570,6 +551,16 @@ pub async fn restore_backup(
     }
 
     let _files = crate::instance::lock_files(state, instance_id).await?;
+    restore_locked(state, instance_id, filename, true).await
+}
+
+/// Undoes a failed update with the backup taken right before it. The caller holds the file
+/// lock. The failed state isn't worth a backup of its own.
+pub async fn roll_back(state: &AppState, instance_id: &str, filename: &str) -> Result<(), String> {
+    restore_locked(state, instance_id, filename, false).await.map(|_| ())
+}
+
+async fn restore_locked(state: &AppState, instance_id: &str, filename: &str, save_current: bool) -> Result<RestoreOutcome, String> {
     let (server_path, instance_dir) = {
         let instances = state.instances.read().await;
         let inst = instances
@@ -593,9 +584,8 @@ pub async fn restore_backup(
     .await
     .map_err(|e| format!("Restore task panicked: {}", e))??;
 
-    save_before_restore(state, instance_id, &server_path, filename, world_only).await?;
-    if let Some(inst) = state.instances.write().await.get_mut(instance_id) {
-        inst.content_backup = None;
+    if save_current {
+        save_before_restore(state, instance_id, &server_path, filename, world_only).await?;
     }
 
     let server = server_path.clone();
@@ -626,6 +616,8 @@ pub async fn restore_backup(
             meta.loader = m.settings.loader;
             meta.loader_version = m.settings.loader_version;
             meta.modrinth_version_id = m.settings.modrinth_version_id;
+            // Backups from before MSM recorded FTB packs don't say it isn't one
+            meta.ftb_pack = m.settings.ftb_pack.or(meta.ftb_pack.take());
             inst.config.server.java_path = m.settings.java_path;
             inst.config.save(&inst.instance_dir).map_err(|e| format!("Files restored, but: {}", e))?;
             let _ = state.log_tx.send(WsEvent::InstanceUpdated {
@@ -929,19 +921,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn content_backup_is_renewed_once_the_server_has_run() {
-        let (state, _server, _, _guard) = instance("content").await;
-        ensure_content_backup(&state, "a").await.unwrap();
-        ensure_content_backup(&state, "a").await.unwrap();
-        assert_eq!(list_backups("a").len(), 1);
-        start_instance(state.clone(), "a").await.unwrap();
-        stop_instance(state.clone(), "a").await.unwrap();
-        wait_for(&state, InstanceStatus::Stopped).await;
-        ensure_content_backup(&state, "a").await.unwrap();
-        assert_eq!(list_backups("a").len(), 2);
-    }
-
-    #[tokio::test]
     async fn auto_restart_waits_for_a_backup() {
         let (state, server, _, _guard) = instance("autorestart").await;
         fs::write(server.join("run.sh"), "echo x >> starts\n[ $(wc -l < starts) = 1 ] && exit 1\nsleep 1\n").unwrap();
@@ -1049,7 +1028,7 @@ pub(crate) mod tests {
             world_only,
             settings: SettingsSnapshot {
                 minecraft_version: "26.1".into(), loader: Some("fabric".into()), loader_version: Some("0.18.5".into()),
-                modrinth_version_id: Some("old".into()), java_path: None,
+                modrinth_version_id: Some("old".into()), ftb_pack: None, java_path: None,
             },
             mods: None,
             datapacks: None,

@@ -166,7 +166,7 @@ async fn lookup_modrinth(client: &reqwest::Client, hashes: &[&String]) -> Result
 }
 
 /// "https://cdn.modrinth.com/data/<project>/versions/…" → project ID
-fn project_from_url(url: &str) -> Option<String> {
+pub(crate) fn project_from_url(url: &str) -> Option<String> {
     let rest = url.split("/data/").nth(1)?;
     Some(rest.split('/').next()?.to_string()).filter(|s| !s.is_empty())
 }
@@ -203,17 +203,6 @@ fn client_override_entries(mrpack: &Path) -> Result<Vec<(String, String, bool)>,
     Ok(by_path.into_iter().map(|(path, (entry, client_only))| (entry, path, client_only)).collect())
 }
 
-/// The installed modpack version's .mrpack, downloaded once and kept in the instance folder.
-async fn cached_mrpack(state: &Arc<AppState>, instance_dir: &Path, version_id: &str) -> Result<PathBuf, String> {
-    let path = instance_dir.join("pack-cache").join(format!("{}.mrpack", version_id));
-    if !path.exists() {
-        let (_, bytes, _) = crate::modpack::fetch_pack(state, version_id).await?;
-        std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(&path, bytes).map_err(|e| format!("Failed to cache modpack: {}", e))?;
-    }
-    Ok(path)
-}
-
 struct InstanceSnapshot {
     display_name: String,
     server_path: PathBuf,
@@ -240,7 +229,7 @@ async fn build_client_set(state: &Arc<AppState>, snap: &InstanceSnapshot) -> Res
     let mut version_label = format!("MC {}", snap.minecraft);
 
     if let Some(version_id) = &snap.pack_version {
-        let path = cached_mrpack(state, &snap.instance_dir, version_id).await?;
+        let path = crate::modpack::cached_mrpack(state, &snap.instance_dir, version_id).await?;
         let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
         let index = crate::modpack::parse_mrpack_index(&bytes)?;
         version_label = format!("{} ({})", index.name, version_id);

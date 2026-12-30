@@ -53,8 +53,8 @@ pub struct InstanceState {
     pub file_lock: Arc<Mutex<()>>,
     /// Held while a backup is made, so two never overlap
     pub backup_lock: Arc<Mutex<()>>,
-    /// The backup taken before mod or datapack updates, while the server hasn't run since
-    pub content_backup: Option<String>,
+    /// The current or last update
+    pub update: Option<Arc<crate::update::UpdateJob>>,
     pub low_tps_streak: u32,
     pub high_ram_alerted: bool,
     pub last_deaths: HashMap<String, DeathInfo>,
@@ -82,7 +82,7 @@ impl InstanceState {
             run_id: 0,
             file_lock: Default::default(),
             backup_lock: Default::default(),
-            content_backup: None,
+            update: None,
             low_tps_streak: 0,
             high_ram_alerted: false,
             last_deaths: HashMap::new(),
@@ -113,6 +113,8 @@ pub struct InstanceInfo {
     pub last_crash: Option<crate::crash::CrashSummary>,
     pub modrinth_project_id: Option<String>,
     pub modrinth_version_id: Option<String>,
+    /// "modrinth" or "ftb" for a server made from a modpack
+    pub pack_source: Option<&'static str>,
 }
 
 impl From<&InstanceState> for InstanceInfo {
@@ -141,6 +143,7 @@ impl From<&InstanceState> for InstanceInfo {
             last_crash: s.last_crash.clone(),
             modrinth_project_id: s.config.instance.modrinth_project_id.clone(),
             modrinth_version_id: s.config.instance.modrinth_version_id.clone(),
+            pack_source: s.config.instance.pack().map(|p| p.source()),
         }
     }
 }
@@ -215,6 +218,10 @@ pub enum WsEvent {
     UpdateLog {
         instance_id: String,
         message: String,
+    },
+    UpdatePhase {
+        instance_id: String,
+        phase: crate::update::Phase,
     },
     UpdateDone {
         instance_id: String,

@@ -11,7 +11,7 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Auto-discovery: drop a server folder into `~/.local/share/msm/instances/` and it appears automatically
 - Per-instance Java version override (useful when different modpacks need different JVM versions)
 - Per-instance max RAM (`-Xmx`) from the Java settings, applied on next server start
-- Loader / Minecraft version updater — runs the installer in-place with live progress output, then test-starts the server; if it crashes, older builds of the loader are tried until one starts
+- [Updates](#updates) for the loader, Minecraft, modpacks, mods and datapacks: a backup first, a test start after, and undone automatically if the server doesn't start
 - Duplicate a stopped server — files, mods, config and world — e.g. to try a pack update on a copy first (player mod sharing starts off on the copy)
 - Delete a stopped server, optionally with its server files and backups (refuses to delete a folder another instance uses)
 
@@ -36,18 +36,18 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - World-only or full-server backup
 - Restore from any listed backup — the server is made to match the backup exactly (files added since are removed), and MSM's version/loader/Java settings and mod list are put back too
 - Restoring first saves the current state as a backup, so a restore can be undone
-- Every modpack, loader, mod or datapack update first takes a full, labelled backup, with a one-click **Roll back** on the Backups page. Mod and datapack updates share one backup until the server runs again
+- Every modpack, loader, mod or datapack update first takes a full, labelled backup, with a one-click **Roll back** on the Backups page
 - Backups from before updates and restores are kept outside the normal rotation (newest 3)
 - If the server stops while it's being backed up, that backup is discarded and reported as failed; scheduled restarts wait for a running backup
 
 ### Mods, datapacks & modpacks
 - Import modpacks from Modrinth or FTB
 - Scans installed mods and checks Modrinth for updates
-- One-click update for individual mods or all at once, while the server is stopped
+- Update the mods you choose; libraries the new versions require are installed with them
 - Moving a server to a newer Minecraft version brings its mods along: MSM first shows which mods have a matching version, which don't yet (they get disabled, not deleted) and which it can't check, then updates everything in one go. Libraries the new versions require are installed with them
 - Add mods from Modrinth (with a warning for client-only mods); disable, re-enable or remove any mod
-- Add datapacks from Modrinth and keep them up to date (updating needs a stopped server)
-- Update an imported Modrinth modpack to a newer version: full backup first, stale pack files removed, your own mods kept
+- Add datapacks from Modrinth and keep them up to date
+- Update a Modrinth or FTB modpack to a newer version, keeping your own mods, choices and config edits — see [Updates](#updates)
 - [Share the server's mods with players](#sharing-mods-with-players): a join page with a self-updating Prism Launcher instance and a `.mrpack` download
 
 ### Whitelist & Bans
@@ -234,6 +234,27 @@ warning_secs  = 300
 ```
 
 When started from a terminal, the dashboard opens in your browser automatically. Logs go to stdout.
+
+## Updates
+
+Open the server's **⋮** menu and choose **Update version**, or update mods and datapacks on the **Content** page. The server can keep running while you do. MSM then:
+
+1. checks and downloads everything
+2. warns players in game, if anyone is online, and stops the server (you can cancel until then)
+3. takes a full backup and installs the update
+4. starts the server to check that it works. After a loader or Minecraft update, older builds of the loader are tried if it crashes
+5. leaves the server running if it was running before
+
+If something goes wrong, the backup is restored and the server is started again if it was running. If another server is running, the test start is skipped, because only one can run at a time.
+
+**Modpacks** from Modrinth and FTB are updated as a whole. The dialog first shows what changes:
+
+- The pack's version of a mod replaces yours if you had updated or added it yourself. Other mods you added are kept.
+- Pack mods you disabled stay disabled, and ones you removed stay removed.
+- Config files you edited are kept if the pack didn't change them. If it did, the pack's version is used and yours is saved next to it with `.msm-old` added to the name.
+- `server.properties`, player lists and the world are never replaced.
+
+For FTB packs imported before MSM recorded the pack, choose the pack and installed version once under **Update version** → **Is this server from an FTB modpack?**
 
 ## Sharing mods with players
 

@@ -3,6 +3,9 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
+use crate::config::FtbPack;
+use crate::modpack::{PackVersionInfo, PackVersions};
+use crate::pack_update::{Origin, Release, ReleaseFile};
 use crate::state::{AppState, WsEvent};
 
 /// FTB moved off api.modpacks.ch; newer packs (e.g. FTB Evolution 2) only exist here.
@@ -12,6 +15,8 @@ pub const FTB_API_BASE: &str = "https://api.feed-the-beast.com/v1/modpacks/publi
 
 #[derive(Deserialize)]
 struct FtbVersionDetails {
+    #[serde(default)]
+    name: String,
     targets: Vec<FtbTarget>,
     files: Vec<FtbFile>,
 }
@@ -33,6 +38,34 @@ struct FtbFile {
     url: String,
     #[serde(default)]
     clientonly: bool,
+    #[serde(default)]
+    size: Option<u64>,
+    #[serde(default)]
+    hashes: FtbHashes,
+}
+
+#[derive(Deserialize, Default)]
+struct FtbHashes {
+    #[serde(default)]
+    sha512: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct FtbPackDetails {
+    name: String,
+    versions: Vec<FtbPackVersion>,
+}
+
+#[derive(Deserialize)]
+struct FtbPackVersion {
+    id: u64,
+    name: String,
+    #[serde(default)]
+    updated: i64,
+    #[serde(default)]
+    private: bool,
+    #[serde(default)]
+    targets: Vec<FtbTarget>,
 }
 
 // ── Public entry point ─────────────────────────────────────────────────────────
@@ -65,29 +98,8 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
 
     log("Fetching modpack info from FTB…");
 
-    let version: FtbVersionDetails = state.http_client
-        .get(format!(
-            "{}/modpack/{}/{}",
-            FTB_API_BASE, req.pack_id, req.version_id
-        ))
-        .header("User-Agent", "msm/0.1")
-        .send().await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("FTB API error: {}", e))?
-        .json().await
-        .map_err(|e| format!("Failed to parse FTB version manifest: {}", e))?;
-
-    // Extract game version and loader
-    let mc_version = version.targets.iter()
-        .find(|t| t.kind == "game" && t.name == "minecraft")
-        .map(|t| t.version.clone())
-        .ok_or_else(|| "No Minecraft version in FTB manifest".to_string())?;
-
-    let loader_target = version.targets.iter().find(|t| t.kind == "modloader");
-    let (loader_name, loader_version) = match loader_target {
-        Some(t) => (Some(t.name.clone()), Some(t.version.clone())),
-        None => (None, None),
-    };
+    let version = fetch_version(&state.http_client, req.pack_id, &req.version_id.to_string()).await?;
+    let (mc_version, loader_name, loader_version) = read_targets(&version.targets)?;
 
     log(&format!(
         "MC {} | {}{}",
@@ -157,15 +169,7 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
                 .map_err(|e| format!("Failed to create dir for {}: {}", file.name, e))?;
         }
 
-        // Fall back to FTB file API if URL is absent
-        let effective_url = if file.url.starts_with("http") {
-            file.url.clone()
-        } else {
-            format!(
-                "{}/modpack/{}/{}/file/{}",
-                FTB_API_BASE, req.pack_id, req.version_id, file.id
-            )
-        };
+        let effective_url = file_url(file, req.pack_id, &req.version_id.to_string());
 
         let bytes = state.http_client
             .get(&effective_url)
@@ -198,6 +202,7 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
             port: req.port,
             modrinth_project_id: None,
             modrinth_version_id: None,
+            ftb_pack: Some(crate::config::FtbPack { pack_id: req.pack_id, version_id: req.version_id }),
         },
         crate::config::ServerConfig {
             path: server_path,
@@ -212,11 +217,88 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
     Ok(())
 }
 
+async fn get_json<T: serde::de::DeserializeOwned>(client: &reqwest::Client, url: String) -> Result<T, String> {
+    client
+        .get(url)
+        .header("User-Agent", "msm/0.1")
+        .send().await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("FTB API error: {}", e))?
+        .json().await
+        .map_err(|e| format!("Failed to parse FTB's answer: {}", e))
+}
+
+async fn fetch_version(client: &reqwest::Client, pack_id: u64, version_id: &str) -> Result<FtbVersionDetails, String> {
+    get_json(client, format!("{}/modpack/{}/{}", FTB_API_BASE, pack_id, version_id)).await
+}
+
+/// (Minecraft version, loader, loader version)
+fn read_targets(targets: &[FtbTarget]) -> Result<(String, Option<String>, Option<String>), String> {
+    let minecraft = targets.iter()
+        .find(|t| t.kind == "game" && t.name == "minecraft")
+        .map(|t| t.version.clone())
+        .ok_or("No Minecraft version in FTB manifest")?;
+    let loader = targets.iter().find(|t| t.kind == "modloader");
+    Ok((minecraft, loader.map(|t| t.name.clone()), loader.map(|t| t.version.clone())))
+}
+
+/// FTB's file API is used when the manifest has no address.
+fn file_url(file: &FtbFile, pack_id: u64, version_id: &str) -> String {
+    if file.url.starts_with("http") {
+        file.url.clone()
+    } else {
+        format!("{}/modpack/{}/{}/file/{}", FTB_API_BASE, pack_id, version_id, file.id)
+    }
+}
+
+pub async fn list_pack_versions(client: &reqwest::Client, pack: &FtbPack) -> Result<PackVersions, String> {
+    let details: FtbPackDetails = get_json(client, format!("{}/modpack/{}", FTB_API_BASE, pack.pack_id)).await?;
+    let mut versions: Vec<FtbPackVersion> = details.versions.into_iter().filter(|v| !v.private || v.id == pack.version_id).collect();
+    versions.sort_by_key(|v| std::cmp::Reverse((v.updated, v.id)));
+    Ok(PackVersions {
+        title: details.name,
+        installed_version_id: Some(pack.version_id.to_string()),
+        versions: versions.into_iter().map(|v| {
+            let of_kind = |kind: &str, name: fn(&FtbTarget) -> &String| v.targets.iter().filter(|t| t.kind == kind).map(|t| name(t).clone()).collect();
+            PackVersionInfo {
+                id: v.id.to_string(),
+                version_number: v.name.clone(),
+                game_versions: of_kind("game", |t| &t.version),
+                loaders: of_kind("modloader", |t| &t.name),
+                date_published: chrono::DateTime::from_timestamp(v.updated, 0).map(|d| d.to_rfc3339()).unwrap_or_default(),
+                name: v.name,
+            }
+        }).collect(),
+    })
+}
+
+pub async fn load_release(client: &reqwest::Client, pack_id: u64, version_id: &str) -> Result<Release, String> {
+    // It goes into an address
+    version_id.parse::<u64>().map_err(|_| format!("'{}' isn't an FTB version", version_id))?;
+    let version = fetch_version(client, pack_id, version_id).await?;
+    let (minecraft, loader, loader_version) = read_targets(&version.targets)?;
+    let mut files = std::collections::BTreeMap::new();
+    for file in version.files.iter().filter(|f| !f.clientonly) {
+        files.insert(relative_path(&file.path, &file.name)?, ReleaseFile {
+            sha512: file.hashes.sha512.clone().filter(|h| !h.is_empty()),
+            project_id: None,
+            origin: if file.size == Some(0) { Origin::Empty } else { Origin::Url(file_url(file, pack_id, version_id)) },
+        });
+    }
+    Ok(Release { pack_name: "FTB modpack".to_string(), version_name: version.name, minecraft, loader, loader_version, files, archive: None })
+}
+
 /// Where a manifest file goes: `dir` is like "./config/" or "mods". Refuses `..`, so a bad
 /// manifest can't write outside the server directory.
 fn file_destination(server_path: &Path, dir: &str, name: &str) -> Result<PathBuf, String> {
-    let relative: Vec<&str> = dir.split('/').filter(|part| !matches!(*part, "" | ".")).chain([name]).collect();
-    crate::modpack::safe_pack_path(server_path, &relative.join("/"))
+    crate::modpack::safe_pack_path(server_path, &relative_path(dir, name)?)
+}
+
+fn relative_path(dir: &str, name: &str) -> Result<String, String> {
+    let parts: Vec<&str> = dir.split('/').filter(|part| !matches!(*part, "" | ".")).chain([name]).collect();
+    let relative = parts.join("/");
+    crate::modpack::safe_pack_path(Path::new("/"), &relative)?;
+    Ok(relative)
 }
 
 #[cfg(test)]

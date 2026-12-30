@@ -162,20 +162,22 @@ function handleEvent(ev) {
     }
 
     case 'update_log':
-      if (ev.instance_id === detailId) appendUpdateLog(ev.message)
+      if (ev.instance_id === _updateId) appendUpdateLog(ev.message)
+      break
+    case 'update_phase':
+      if (ev.instance_id === _updateId) renderUpdatePhase(ev.phase)
       break
     case 'update_done': {
       const inst = instances.get(ev.instance_id)
       if (inst) {
         inst.minecraft_version = ev.minecraft_version
         inst.loader_version    = ev.loader_version
-        if (detailId === ev.instance_id) { refreshDetail(inst); loadMods(inst.id) }
       }
-      onUpdateDone(ev.instance_id)
+      onUpdateFinished(ev.instance_id, null)
       break
     }
     case 'update_failed':
-      onUpdateFailed(ev.instance_id, ev.error)
+      onUpdateFinished(ev.instance_id, ev.error)
       break
 
     case 'instance_updated': {
@@ -440,7 +442,7 @@ function openServerMenu(anchor) {
   // Copying or deleting a running server's files isn't safe
   const stoppedOnly = isStopped(inst) ? {} : { isDisabled: true, hint: 'Stop the server first' }
   openMenu(anchor, inst.display_name, [
-    { label: 'Update version', onSelect: openUpdateModal },
+    { label: 'Update version', onSelect: () => openUpdateModal('version') },
     { label: 'Share mods with players', onSelect: openShareModal },
     { label: 'Duplicate', onSelect: openDuplicateModal, ...stoppedOnly },
     { label: 'Delete server…', onSelect: openDeleteModal, isDanger: true, ...stoppedOnly },
@@ -1785,7 +1787,7 @@ function versionHTML(version, update) {
 function modRowHTML(mod, update) {
   const file = jsArg(encodeURIComponent(mod.filename))
   const updateBtn = update
-    ? `<button class="btn-outline" onclick="doUpdateMod(${jsArg(mod.modrinth_project_id)}, this)">Update</button>`
+    ? `<button class="btn-outline" onclick="openUpdateModal('mods', ${jsArg(mod.modrinth_project_id)})">Update</button>`
     : ''
   return `<div class="row ${mod.disabled ? 'row-off' : ''}">
     <div class="row-main">
@@ -1891,51 +1893,6 @@ async function doCheckUpdates() {
   }
 }
 
-function canUpdateContent(id, showMsg) {
-  if (isStopped(instances.get(id))) return true
-  showMsg('Stop the server before updating.', 'error')
-  return false
-}
-
-async function doUpdateMod(projectId, btnEl) {
-  const id = detailId
-  if (!id || !canUpdateContent(id, setModsMsg)) return
-  btnEl.disabled = true
-  setModsMsg('Updating mod — backing up the server first if needed…', '')
-  try {
-    await api('POST', `/api/instances/${id}/mods/${encodeURIComponent(projectId)}/update`)
-    const mods = await api('GET', `/api/instances/${id}/mods`)
-    // The other updates found earlier still apply
-    const updates = modsData.get(id)?.updates?.filter(u => u.project_id !== projectId) ?? null
-    modsData.set(id, { mods: mods ?? [], updates })
-    if (detailId !== id) return
-    renderMods()
-    setModsMsg('Mod updated. If it causes trouble, roll back on the Backups page.', 'success')
-  } catch (e) {
-    btnEl.disabled = false
-    if (detailId === id) setModsMsg('Update failed: ' + e.message, 'error')
-  }
-}
-
-async function doUpdateAll() {
-  const id = detailId
-  if (!id || !canUpdateContent(id, setModsMsg)) return
-  const btn = document.getElementById('btn-update-all')
-  btn.disabled = true
-  setModsMsg('Updating all mods — backing up the server first if needed…', '')
-  try {
-    await api('POST', `/api/instances/${id}/mods/update-all`)
-    const mods = await api('GET', `/api/instances/${id}/mods`)
-    modsData.set(id, { mods: mods ?? [], updates: [] })
-    if (detailId !== id) return
-    renderMods()
-    setModsMsg('All mods updated. If something breaks, roll back on the Backups page.', 'success')
-  } catch (e) {
-    await loadMods(id)   // some may have been installed
-    if (detailId === id) setModsMsg('Update failed: ' + e.message, 'error')
-  }
-}
-
 let _modsMsgTimer = null
 function setModsMsg(text, type) {
   const el = document.getElementById('mods-status-msg')
@@ -1992,7 +1949,7 @@ function renderDatapacks() {
 
 function datapackRowHTML(dp, update) {
   const updateBtn = update
-    ? `<button class="btn-outline" onclick="doUpdateDatapack(${jsArg(dp.modrinth_project_id)}, this)">Update</button>`
+    ? `<button class="btn-outline" onclick="openUpdateModal('datapacks', ${jsArg(dp.modrinth_project_id)})">Update</button>`
     : ''
   return `<div class="row">
     <div class="row-main"><div class="row-title">${esc(dp.name)}</div><div class="row-sub">${versionHTML(dp.version_number, update)}</div></div>
@@ -2033,45 +1990,6 @@ async function doCheckDatapackUpdates() {
     setDatapacksMsg('Update check failed: ' + e.message, 'error')
   } finally {
     btn.disabled = false
-  }
-}
-
-async function doUpdateDatapack(projectId, btnEl) {
-  const id = detailId
-  if (!id || !canUpdateContent(id, setDatapacksMsg)) return
-  btnEl.disabled = true
-  setDatapacksMsg('Updating datapack — backing up the server first if needed…', '')
-  try {
-    await api('POST', `/api/instances/${id}/datapacks/${encodeURIComponent(projectId)}/update`)
-    const datapacks = await api('GET', `/api/instances/${id}/datapacks`)
-    // The other updates found earlier still apply
-    const updates = datapacksData.get(id)?.updates?.filter(u => u.project_id !== projectId) ?? null
-    datapacksData.set(id, { datapacks: datapacks ?? [], updates })
-    if (detailId !== id) return
-    renderDatapacks()
-    setDatapacksMsg('Datapack updated. If it causes trouble, roll back on the Backups page.', 'success')
-  } catch (e) {
-    btnEl.disabled = false
-    if (detailId === id) setDatapacksMsg('Update failed: ' + e.message, 'error')
-  }
-}
-
-async function doUpdateAllDatapacks() {
-  const id = detailId
-  if (!id || !canUpdateContent(id, setDatapacksMsg)) return
-  const btn = document.getElementById('btn-update-all-dp')
-  btn.disabled = true
-  setDatapacksMsg('Updating all datapacks — backing up the server first if needed…', '')
-  try {
-    await api('POST', `/api/instances/${id}/datapacks/update-all`)
-    const datapacks = await api('GET', `/api/instances/${id}/datapacks`)
-    datapacksData.set(id, { datapacks: datapacks ?? [], updates: [] })
-    if (detailId !== id) return
-    renderDatapacks()
-    setDatapacksMsg('All datapacks updated. If something breaks, roll back on the Backups page.', 'success')
-  } catch (e) {
-    await loadDatapacks(id)   // some may have been installed
-    if (detailId === id) setDatapacksMsg('Update failed: ' + e.message, 'error')
   }
 }
 
@@ -3454,59 +3372,97 @@ function showSettingsMsg(elId, text, type) {
 }
 
 // ─── Update version wizard ────────────────────────────────────────────────────
-async function openUpdateModal() {
-  if (!detailId) return
-  const id   = detailId
+const LOADERS_WITH_UPDATES = "Version updates are available for NeoForge, Forge and Fabric servers."
+
+let _updateId   = null      // server the dialog is about
+let _updateMode = 'loader'  // 'pack', 'loader', 'mods' or 'datapacks'
+let _updatePack = null      // { title, installed_version_id, versions }
+
+const el$ = id => document.getElementById(id)
+const showIf = (id, isShown) => el$(id).classList.toggle('hidden', !isShown)
+
+function showUpdateError(msg) {
+  el$('update-error').textContent = msg
+  showIf('update-error', !!msg)
+}
+
+/** kind: 'version', 'mods' or 'datapacks'; onlyProject ticks just that mod or datapack. */
+async function openUpdateModal(kind, onlyProject = null) {
+  const id = detailId
   const inst = instances.get(id)
-  document.getElementById('update-form').reset()
-  document.getElementById('update-error').classList.add('hidden')
-  document.getElementById('update-mc-note').classList.add('hidden')
-  document.getElementById('update-step-1').classList.remove('hidden')
-  document.getElementById('update-step-2').classList.add('hidden')
-  document.getElementById('update-log-output').innerHTML = ''
-  document.getElementById('update-progress-msg').textContent = ''
-  document.getElementById('btn-update-close').classList.add('hidden')
-  document.getElementById('btn-update-submit').disabled = false
-  document.getElementById('btn-update-submit').textContent = 'Download & Install'
-  const loader = inst?.loader
-  const name   = LOADER_NAMES[loader] ?? loader ?? 'Unknown loader'
-  document.getElementById('update-current-ver').textContent =
-    inst ? `Current: ${name} ${inst.loader_version ?? ''} · MC ${inst.minecraft_version}` : ''
-  document.getElementById('update-loader-ver-label').textContent = `New ${name} Version`
-  document.getElementById('update-modal-backdrop').classList.remove('hidden')
-
-  // Instances imported from a Modrinth modpack update the whole pack by default
-  const isPack = !!inst?.modrinth_project_id
-  document.getElementById('update-mode').classList.toggle('hidden', !isPack)
-  setUpdateMode(isPack ? 'pack' : 'loader')
-  if (isPack) loadUpdatePackVersions(id)
-  document.getElementById('update-mods').classList.add('hidden')
-  _updateModsCheck++
-
-  const mcSel  = document.getElementById('update-mc-ver')
-  const verSel = document.getElementById('update-loader-ver')
-  const btn    = document.getElementById('btn-update-submit')
-  const showError = (msg) => {
-    mcSel.innerHTML = verSel.innerHTML = ''
-    btn.disabled = !isPack  // a modpack can still be updated as a whole
-    const errorEl = document.getElementById('update-error')
-    errorEl.textContent = msg
-    errorEl.classList.remove('hidden')
-  }
-  if (!inst || !LOADER_NAMES[loader]) {
-    showError('Version updates are available for NeoForge, Forge and Fabric servers.')
+  if (!inst) return
+  _updateId = id
+  let current = null
+  try { current = await api('GET', `/api/instances/${id}/update`) } catch { /* starting one will tell */ }
+  if (_updateId !== id) return
+  if (current && isUpdateActive(current.phase)) {
+    showUpdateProgress(current)
     return
   }
+
+  showIf('update-step-1', true)
+  showIf('update-step-2', false)
+  showIf('update-ftb-link', false)
+  showIf('update-mods', false)
+  showIf('update-mc-note', false)
+  showUpdateError('')
+  el$('update-form').reset()
+  el$('update-title').textContent = { version: 'Update version', mods: 'Update mods', datapacks: 'Update datapacks' }[kind]
+  renderUpdateRunningNote(inst)
+  showIf('update-modal-backdrop', true)
+
+  showIf('update-current-ver', kind === 'version')
+  if (kind !== 'version') {
+    showIf('update-mode', false)
+    renderContentChoices(kind, onlyProject)
+    setUpdateMode(kind)
+    return
+  }
+  const name = LOADER_NAMES[inst.loader] ?? inst.loader ?? 'Unknown loader'
+  el$('update-current-ver').textContent = `Current: ${name} ${inst.loader_version ?? ''} · MC ${inst.minecraft_version}`
+  el$('update-loader-ver-label').textContent = `New ${name} Version`
+  openPackOrLoaderUpdate(inst)
+}
+
+function openPackOrLoaderUpdate(inst) {
+  // Servers made from a modpack update the whole pack by default
+  const isPack = !!inst.pack_source
+  showIf('update-mode', isPack)
+  showIf('update-ftb-link', !isPack)
+  _updatePack = null
+  setUpdateMode(isPack ? 'pack' : 'loader')
+  if (isPack) loadUpdatePackVersions(inst.id)
+  loadUpdateLoaderVersions(inst)
+}
+
+function renderUpdateRunningNote(inst) {
+  const isUp = !isStopped(inst)
+  showIf('update-running', isUp)
+  const players = inst.players ?? []
+  el$('update-running-note').textContent = !isUp ? ''
+    : (players.length ? `Online now: ${players.join(', ')}. ` : 'Nobody is online, so there will be no wait. ') +
+      'The server stops for the update and comes back by itself.'
+}
+
+async function loadUpdateLoaderVersions(inst) {
+  const mcSel  = el$('update-mc-ver')
+  const verSel = el$('update-loader-ver')
+  const fail = (msg) => {
+    mcSel.innerHTML = verSel.innerHTML = ''
+    if (_updateMode === 'loader') showUpdateError(msg)   // a modpack can still be updated as a whole
+    renderUpdateSubmit()
+  }
+  if (!LOADER_NAMES[inst.loader]) return fail(LOADERS_WITH_UPDATES)
 
   setSelectLoading(mcSel, verSel)
+  renderUpdateSubmit()
   let entries
   try {
-    entries = await fetchLoaderVersions(loader)
+    entries = await fetchLoaderVersions(inst.loader)
   } catch (err) {
-    showError(`Failed to load ${name} versions: ${err.message}`)
-    return
+    return fail(`Failed to load ${LOADER_NAMES[inst.loader]} versions: ${err.message}`)
   }
-  if (detailId !== id) return
+  if (_updateId !== inst.id) return
 
   // Worlds can't be opened by older Minecraft versions, so only offer the current one and newer
   const choices = entries.filter(e => compareMcVersions(e.minecraft, inst.minecraft_version) >= 0)
@@ -3515,48 +3471,91 @@ async function openUpdateModal() {
   renderUpdateLoaderVersions()
 }
 
-let _updateMode = 'loader'
-let _updatePack = null  // { title, installed_version_id, versions }
-
 function setUpdateMode(mode) {
   _updateMode = mode
   document.querySelectorAll('#update-mode button').forEach(b => b.classList.toggle('active', b.dataset.mode === mode))
-  document.getElementById('update-pack-section').classList.toggle('hidden', mode !== 'pack')
-  document.getElementById('update-loader-section').classList.toggle('hidden', mode !== 'loader')
+  showIf('update-pack-section', mode === 'pack')
+  showIf('update-loader-section', mode === 'loader')
+  showIf('update-content-section', mode === 'mods' || mode === 'datapacks')
+  _isUpdateChecked = true
+  _updateCheck++
+  showUpdateError('')
   // The mod check only applies to Minecraft version changes in loader mode
-  const mc = document.getElementById('update-mc-ver').value
-  checkUpdateMods(mode === 'loader' ? instances.get(detailId) : null, mc)
+  if (mode === 'loader') checkUpdateMods(instances.get(_updateId), el$('update-mc-ver').value)
+  if (mode === 'pack' && _updatePack) previewPackUpdate()
+  renderUpdateSubmit()
+}
+
+// ── What gets updated ──
+
+// False while the choice made is still being checked, or when that failed
+let _isUpdateChecked = true
+let _updateCheck = 0
+
+function updateRequest() {
+  if (_updateMode === 'pack') {
+    const version_id = el$('update-pack-version').value
+    const installed_version_id = _updatePack?.installed_version_id ? null : el$('update-pack-installed').value
+    return version_id && _updatePack ? { kind: 'modpack', version_id, installed_version_id } : null
+  }
+  if (_updateMode === 'loader') {
+    const minecraft_version = el$('update-mc-ver').value
+    const loader_version    = el$('update-loader-ver').value
+    return minecraft_version && loader_version ? { kind: 'version', minecraft_version, loader_version } : null
+  }
+  const project_ids = [...document.querySelectorAll('#update-content-section input:checked')].map(i => i.value)
+  return project_ids.length ? { kind: _updateMode, project_ids } : null
+}
+
+function renderUpdateSubmit() {
+  const btn = el$('btn-update-submit')
+  const request = updateRequest()
+  btn.disabled = !request || !_isUpdateChecked
+  const count = request?.project_ids?.length
+  btn.textContent = count ? `Update ${count} ${count === 1 ? _updateMode.slice(0, -1) : _updateMode}` : 'Update'
+}
+
+function renderContentChoices(kind, onlyProject) {
+  const updates = (kind === 'mods' ? modsData : datapacksData).get(_updateId)?.updates ?? []
+  const hasPackMods = updates.some(u => u.from_pack)
+  el$('update-content-section').innerHTML = (hasPackMods
+    ? '<div class="update-mods-note">Mods from the modpack are best updated with the pack: its author tests those versions together.</div>' : '') +
+    `<ul>${updates.map(u => `<li class="pick">
+      <label><input type="checkbox" value="${esc(u.project_id)}" onchange="renderUpdateSubmit()"
+        ${(onlyProject ? u.project_id === onlyProject : !u.from_pack) ? 'checked' : ''}>
+        <span class="update-mods-name">${esc(u.name)}${u.from_pack ? ' <span class="tag">from the modpack</span>' : ''}</span></label>
+      <span class="update-mods-detail">${esc(u.installed_version_number)} → ${esc(u.latest_version_number)}</span></li>`).join('')}</ul>`
 }
 
 async function loadUpdatePackVersions(id) {
-  const newSel = document.getElementById('update-pack-version')
-  const oldSel = document.getElementById('update-pack-installed')
+  const newSel = el$('update-pack-version')
+  const oldSel = el$('update-pack-installed')
   setSelectLoading(newSel)
-  _updatePack = null
+  showIf('update-pack-preview', false)
+  let pack
   try {
-    _updatePack = await api('GET', `/api/instances/${id}/modpack/versions`)
+    pack = await api('GET', `/api/instances/${id}/modpack/versions`)
   } catch (err) {
     newSel.innerHTML = ''
-    const errorEl = document.getElementById('update-error')
-    errorEl.textContent = `Failed to load modpack versions: ${err.message}`
-    errorEl.classList.remove('hidden')
+    if (_updateId === id && _updateMode === 'pack') showUpdateError(`Failed to load modpack versions: ${err.message}`)
     return
   }
-  if (detailId !== id) return
+  if (_updateId !== id) return
+  _updatePack = pack
 
   const inst = instances.get(id)
-  const known = _updatePack.installed_version_id
-  const installed = _updatePack.versions.find(v => v.id === known)
-  document.getElementById('update-current-ver').textContent =
-    `Current: ${_updatePack.title} ${installed?.version_number ?? '(version unknown)'} · ` +
+  const known = pack.installed_version_id
+  const installed = pack.versions.find(v => v.id === known)
+  el$('update-current-ver').textContent =
+    `Current: ${pack.title} ${installed?.version_number ?? '(version unknown)'} · ` +
     `${LOADER_NAMES[inst.loader] ?? inst.loader ?? ''} ${inst.loader_version ?? ''} · MC ${inst.minecraft_version}`
 
   // Unknown installed version: ask, suggesting the newest one for the current Minecraft version
-  document.getElementById('update-pack-installed-field').classList.toggle('hidden', !!installed)
-  if (!installed) {
-    oldSel.innerHTML = _updatePack.versions.map(v => packVersionOption(v)).join('')
+  showIf('update-pack-installed-field', !known)
+  if (!known) {
+    oldSel.innerHTML = pack.versions.map(v => packVersionOption(v)).join('')
     oldSel.disabled = false
-    const guess = _updatePack.versions.find(v => v.game_versions.includes(inst.minecraft_version))
+    const guess = pack.versions.find(v => v.game_versions.includes(inst.minecraft_version))
     if (guess) oldSel.value = guess.id
   }
   renderUpdatePackChoices()
@@ -3577,55 +3576,143 @@ function renderUpdatePackChoices() {
     ? newer.map(v => packVersionOption(v)).join('')
     : '<option value="">Already on the newest version</option>'
   newSel.disabled = !newer.length
+  previewPackUpdate()
+}
+
+function updateRowHTML(cls, name, detail) {
+  return `<li class="${cls}"><span class="update-mods-name">${esc(name)}</span><span class="update-mods-detail">${detail}</span></li>`
+}
+
+// Show what the new pack version changes, and what happens to the owner's own changes
+async function previewPackUpdate() {
+  const box = el$('update-pack-preview')
+  const check = ++_updateCheck
+  const request = _updateMode === 'pack' ? updateRequest() : null
+  _isUpdateChecked = !request
+  showIf('update-pack-preview', !!request)
+  renderUpdateSubmit()
+  if (!request) return
+  box.innerHTML = '<div class="update-mods-head">Checking what changes…</div>'
+  const query = new URLSearchParams({ version_id: request.version_id })
+  if (request.installed_version_id) query.set('installed_version_id', request.installed_version_id)
+  let plan
+  try {
+    plan = await api('GET', `/api/instances/${_updateId}/modpack/preview?${query}`)
+  } catch (err) {
+    if (check === _updateCheck) box.innerHTML = `<div class="update-mods-head bad">Couldn't check the update: ${esc(err.message)}</div>`
+    return
+  }
+  if (check !== _updateCheck) return
+  _isUpdateChecked = true
+  renderUpdateSubmit()
+
+  const rows = [
+    ...plan.replaced_yours.map(c => updateRowHTML('bad', c.name, `your ${esc(c.from)} becomes the pack's ${esc(c.to)}`)),
+    ...plan.conflicts.map(f => updateRowHTML('bad', f, "changed by you and the pack · the pack's is used, yours is kept as .msm-old")),
+    ...plan.stays_removed.map(n => updateRowHTML('unknown', n, "you removed it · stays out")),
+    ...plan.stays_disabled.map(n => updateRowHTML('unknown', n, 'stays disabled')),
+    ...plan.added.map(n => updateRowHTML('new', n, 'new')),
+    ...plan.removed.map(n => updateRowHTML('bad', n, 'no longer in the pack · removed')),
+    ...plan.updated.map(c => updateRowHTML('ok', c.name, `${esc(c.from)} → ${esc(c.to)}`)),
+  ]
+  const counts = [[plan.updated.length + plan.replaced_yours.length, 'updated'], [plan.added.length, 'added'], [plan.removed.length, 'removed']]
+  const mods = counts.filter(([n]) => n).map(([n, what]) => `${n} ${what}`).join(', ')
+  box.innerHTML = `<div class="update-mods-head">Mods: ${mods || 'no changes'}. Config and other files: ${plan.other_files || 'no'} change${plan.other_files === 1 ? '' : 's'}.</div>` +
+    (rows.length ? `<ul>${rows.join('')}</ul>` : '')
+}
+
+// ── Servers imported before MSM recorded their FTB pack ──
+
+let _ftbLinkPacks = []
+
+async function searchFtbLink() {
+  const term = el$('update-ftb-term').value.trim()
+  if (!term) return
+  const packSel = el$('update-ftb-pack')
+  showUpdateError('')
+  setSelectLoading(packSel)
+  try {
+    _ftbLinkPacks = ((await api('GET', `/api/ftb/search?term=${encodeURIComponent(term)}`)).packs ?? []).filter(p => p?.id)
+  } catch (err) {
+    _ftbLinkPacks = []
+    showUpdateError(`Search failed: ${err.message}`)
+  }
+  packSel.innerHTML = _ftbLinkPacks.map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('') || '<option value="">No packs found</option>'
+  packSel.disabled = !_ftbLinkPacks.length
+  renderFtbLinkVersions()
+}
+
+function renderFtbLinkVersions() {
+  const pack = _ftbLinkPacks.find(p => String(p.id) === el$('update-ftb-pack').value)
+  const versions = [...(pack?.versions ?? [])].sort((a, b) => (b.updated || 0) - (a.updated || 0))
+  const versionSel = el$('update-ftb-version')
+  versionSel.innerHTML = versions.map(v => `<option value="${esc(v.id)}">${esc(v.name)}</option>`).join('')
+  versionSel.disabled = el$('btn-ftb-link').disabled = !versions.length
+  // Suggest the newest version for the same Minecraft and loader version
+  const inst = instances.get(_updateId)
+  const has = (v, value) => (v.targets ?? []).some(t => t.version === value)
+  const guess = versions.find(v => has(v, inst.minecraft_version) && has(v, inst.loader_version)) ?? versions.find(v => has(v, inst.minecraft_version))
+  if (guess) versionSel.value = guess.id
+}
+
+async function saveFtbLink() {
+  const id = _updateId
+  try {
+    await api('POST', `/api/instances/${id}/modpack/ftb`, {
+      pack_id: Number(el$('update-ftb-pack').value), version_id: Number(el$('update-ftb-version').value),
+    })
+  } catch (err) {
+    showUpdateError(err.message)
+    return
+  }
+  if (_updateId === id) openPackOrLoaderUpdate({ ...instances.get(id), pack_source: 'ftb' })
 }
 
 function renderUpdateLoaderVersions() {
-  const inst  = instances.get(detailId)
+  const inst  = instances.get(_updateId)
   const mc    = document.getElementById('update-mc-ver').value
   const entry = cachedLoaderVersions(inst?.loader).find(e => e.minecraft === mc)
   fillLoaderVersionSelect(document.getElementById('update-loader-ver'), entry?.loaders ?? [])
   document.getElementById('update-mc-note').classList.toggle('hidden', !inst || mc === inst.minecraft_version)
-  checkUpdateMods(inst, mc)
+  if (_updateMode === 'loader') checkUpdateMods(inst, mc)
+  renderUpdateSubmit()
 }
 
 // Moving to another Minecraft version brings the mods along: show what will happen to each first
-let _updateModsCheck = 0
 async function checkUpdateMods(inst, mc) {
   const box = document.getElementById('update-mods')
-  const btn = document.getElementById('btn-update-submit')
-  const check = ++_updateModsCheck
-  btn.textContent = 'Download & Install'
+  const check = ++_updateCheck
   if (!inst || !mc || mc === inst.minecraft_version) {
     box.classList.add('hidden')
-    btn.disabled = false
+    _isUpdateChecked = true
+    renderUpdateSubmit()
     return
   }
   box.classList.remove('hidden')
   box.innerHTML = `<div class="update-mods-head">Checking your mods for Minecraft ${esc(mc)}…</div>`
-  btn.disabled = true
+  _isUpdateChecked = false
+  renderUpdateSubmit()
   let plan
   try {
     plan = await api('GET', `/api/instances/${inst.id}/update-version/mods?minecraft_version=${encodeURIComponent(mc)}`)
   } catch (err) {
-    if (check !== _updateModsCheck) return
+    if (check !== _updateCheck) return
     box.innerHTML = `<div class="update-mods-head bad">Couldn't check the mods: ${esc(err.message)}</div>`
     return
   }
-  if (check !== _updateModsCheck) return
+  if (check !== _updateCheck) return
 
   const total = plan.updates.length + plan.compatible.length + plan.missing.length + plan.unknown.length
-  const added = plan.dependencies.length
-  btn.disabled = false
+  _isUpdateChecked = true
+  renderUpdateSubmit()
   if (!total) { box.classList.add('hidden'); return }
 
-  const row = (cls, name, detail) =>
-    `<li class="${cls}"><span class="update-mods-name">${esc(name)}</span><span class="update-mods-detail">${detail}</span></li>`
   const rows = [
-    ...plan.updates.map(u => row('ok', u.name, `${esc(u.installed_version_number)} → ${esc(u.latest_version_number)}`)),
-    ...plan.dependencies.map(d => row('new', d.name, `new · required by ${esc(d.required_by)}`)),
-    ...plan.compatible.map(n => row('ok', n, 'already compatible')),
-    ...plan.missing.map(m => row('bad', m.name, m.needs ? `needs ${esc(m.needs)}, which has no version yet · will be disabled` : 'no version yet · will be disabled')),
-    ...plan.unknown.map(n => row('unknown', n, 'not on Modrinth · left as is')),
+    ...plan.updates.map(u => updateRowHTML('ok', u.name, `${esc(u.installed_version_number)} → ${esc(u.latest_version_number)}`)),
+    ...plan.dependencies.map(d => updateRowHTML('new', d.name, `new · required by ${esc(d.required_by)}`)),
+    ...plan.compatible.map(n => updateRowHTML('ok', n, 'already compatible')),
+    ...plan.missing.map(m => updateRowHTML('bad', m.name, m.needs ? `needs ${esc(m.needs)}, which has no version yet · will be disabled` : 'no version yet · will be disabled')),
+    ...plan.unknown.map(n => updateRowHTML('unknown', n, 'not on Modrinth · left as is')),
   ]
   const problems = plan.missing.length + plan.unknown.length
   let head
@@ -3639,8 +3726,6 @@ async function checkUpdateMods(inst, mc) {
       `<div class="update-mods-note">Blocks and items from disabled mods disappear from the world. Wait for an update, or go ahead: the backup lets you roll back.</div>`
   }
   box.innerHTML = head + `<ul>${rows.join('')}</ul>`
-  const changed = plan.updates.length + added
-  if (changed) btn.textContent = `Update Server & ${changed} Mod${changed === 1 ? '' : 's'}`
 }
 
 function closeUpdateModal() {
@@ -3653,69 +3738,85 @@ function updateBackdropClose(e) {
 
 async function submitUpdate(e) {
   e.preventDefault()
-  if (!detailId) return
-  const btn     = document.getElementById('btn-update-submit')
-  const errorEl = document.getElementById('update-error')
-  btn.disabled  = true
-  btn.textContent = 'Installing…'
-  errorEl.classList.add('hidden')
-
-  const minecraft_version = document.getElementById('update-mc-ver').value
-  const loader_version    = document.getElementById('update-loader-ver').value
-  const packVersion       = document.getElementById('update-pack-version').value
-  const packInstalled     = _updatePack?.installed_version_id ? null : document.getElementById('update-pack-installed').value
-  if (_updateMode === 'pack' ? !packVersion : !(minecraft_version && loader_version)) {
-    btn.disabled = false
-    btn.textContent = 'Download & Install'
-    errorEl.textContent = 'Choose a version to install.'
-    errorEl.classList.remove('hidden')
-    return
-  }
-
-  document.getElementById('update-step-1').classList.add('hidden')
-  document.getElementById('update-step-2').classList.remove('hidden')
-  document.getElementById('update-progress-msg').textContent = 'Downloading & installing…'
-
+  const id = _updateId
+  const request = updateRequest()
+  if (!request) return
+  el$('btn-update-submit').disabled = true
+  showUpdateError('')
+  showUpdateProgress({ phase: 'preparing', lines: [], error: null })
   try {
-    if (_updateMode === 'pack') {
-      await api('POST', `/api/instances/${detailId}/modpack/update`, { version_id: packVersion, installed_version_id: packInstalled })
-    } else {
-      await api('POST', `/api/instances/${detailId}/update-version`, { minecraft_version, loader_version })
-    }
+    await api('POST', `/api/instances/${id}/update`, { ...request, warning_secs: Number(el$('update-warning-secs').value) })
   } catch (err) {
-    document.getElementById('update-step-1').classList.remove('hidden')
-    document.getElementById('update-step-2').classList.add('hidden')
-    btn.disabled = false
-    btn.textContent = 'Download & Install'
-    errorEl.textContent = err.message
-    errorEl.classList.remove('hidden')
+    if (_updateId !== id) return
+    showIf('update-step-1', true)
+    showIf('update-step-2', false)
+    renderUpdateSubmit()
+    showUpdateError(err.message)
   }
 }
 
-function appendUpdateLog(msg) {
-  const el = document.getElementById('update-log-output')
-  if (!el) return
+// ── Progress ──
+
+const UPDATE_PHASES = {
+  preparing: 'Checking and downloading — the server is untouched so far.',
+  countdown: 'Warning players before stopping the server…',
+  working:   'Updating — this can take several minutes. You can close this window.',
+  done:      'Update finished.',
+  failed:    'The update failed.',
+  cancelled: 'Cancelled.',
+}
+
+function isUpdateActive(phase) {
+  return ['preparing', 'countdown', 'working'].includes(phase)
+}
+
+function showUpdateProgress({ phase, lines, error }) {
+  showIf('update-step-1', false)
+  showIf('update-step-2', true)
+  showIf('update-modal-backdrop', true)
+  el$('update-log-output').innerHTML = ''
+  lines.forEach(line => appendUpdateLog(line))
+  if (error) appendUpdateLog(error, true)
+  renderUpdatePhase(phase)
+}
+
+function renderUpdatePhase(phase) {
+  el$('update-progress-msg').textContent = UPDATE_PHASES[phase] ?? ''
+  showIf('btn-update-cancel', phase === 'preparing' || phase === 'countdown')
+}
+
+function appendUpdateLog(msg, isError = false) {
+  const log = el$('update-log-output')
   const line = document.createElement('div')
-  line.className = 'setup-log-line'
+  line.className = 'setup-log-line' + (isError ? ' setup-log-error' : '')
   line.textContent = msg
-  el.appendChild(line)
-  el.scrollTop = el.scrollHeight
+  log.appendChild(line)
+  log.scrollTop = log.scrollHeight
 }
 
-function onUpdateDone(instanceId) {
-  document.getElementById('update-progress-msg').textContent = 'Update complete!'
-  document.getElementById('btn-update-close').classList.remove('hidden')
-  appendUpdateLog('✓ Version updated successfully.')
-  appendUpdateLog('If something is wrong after starting the server, use "Roll back" on the pre-update backup in the Backups tab.')
+async function cancelUpdate() {
+  try {
+    await api('DELETE', `/api/instances/${_updateId}/update`)
+  } catch (err) {
+    showToast('Update', err.message, 'warning')
+  }
 }
 
-function onUpdateFailed(instanceId, error) {
-  document.getElementById('update-progress-msg').textContent = ''
-  document.getElementById('btn-update-close').classList.remove('hidden')
-  const errEl = document.createElement('div')
-  errEl.className = 'setup-log-line setup-log-error'
-  errEl.textContent = '✗ ' + error
-  document.getElementById('update-log-output').appendChild(errEl)
+function onUpdateFinished(id, error) {
+  // What's installed may have changed, even when an update was undone
+  for (const [data, load] of [[modsData, loadMods], [datapacksData, loadDatapacks]]) {
+    data.delete(id)
+    if (detailId === id) load(id)
+  }
+  if (detailId === id) refreshDetail(instances.get(id))
+
+  const isCancelled = !!error?.startsWith('Update cancelled')
+  const isWatching = _updateId === id && !el$('update-modal-backdrop').classList.contains('hidden')
+  if (_updateId === id) {
+    if (error) appendUpdateLog(error, !isCancelled)
+    renderUpdatePhase(isCancelled ? 'cancelled' : error ? 'failed' : 'done')
+  }
+  if (!isWatching) showToast(instances.get(id)?.display_name ?? id, error ?? 'Update finished', error ? 'error' : 'success')
 }
 
 // ─── Toasts ───────────────────────────────────────────────────────────────────

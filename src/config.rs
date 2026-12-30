@@ -236,7 +236,7 @@ mod tests {
         let meta = |mc: &str, loader: &str, lv: &str| InstanceMeta {
             name: "x".into(), display_name: None, minecraft_version: mc.into(),
             loader: Some(loader.into()), loader_version: Some(lv.into()), port: 25565,
-            modrinth_project_id: None, modrinth_version_id: None,
+            modrinth_project_id: None, modrinth_version_id: None, ftb_pack: None,
         };
         let mut m = meta("1.26.1", "neoforge", "26.1.0.19-beta");
         assert_eq!(repair_minecraft_version(&mut m).as_deref(), Some("1.26.1"));
@@ -265,7 +265,7 @@ mod tests {
         let mut m = InstanceMeta {
             name: "x".into(), display_name: None, minecraft_version: "26.1".into(),
             loader: Some("neoforge".into()), loader_version: None, port: 25565,
-            modrinth_project_id: None, modrinth_version_id: None,
+            modrinth_project_id: None, modrinth_version_id: None, ftb_pack: None,
         };
         assert!(fill_loader_from_run_sh(&mut m, &dir));
         assert_eq!(m.loader_version.as_deref(), Some("26.1.0.19-beta"));
@@ -293,7 +293,7 @@ mod tests {
         let mut m = InstanceMeta {
             name: "x".into(), display_name: None, minecraft_version: "1.21.1".into(),
             loader: Some("neoforge".into()), loader_version: None, port: 25565,
-            modrinth_project_id: None, modrinth_version_id: None,
+            modrinth_project_id: None, modrinth_version_id: None, ftb_pack: None,
         };
 
         // Unreadable versions still correct the loader, once
@@ -379,6 +379,40 @@ pub struct InstanceMeta {
     /// Installed modpack version; unknown for packs imported before this was recorded
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub modrinth_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ftb_pack: Option<FtbPack>,
+}
+
+/// The FTB modpack a server was made from, and its installed version.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct FtbPack {
+    pub pack_id: u64,
+    pub version_id: u64,
+}
+
+impl InstanceMeta {
+    /// The modpack this server was made from, if MSM knows it.
+    pub fn pack(&self) -> Option<crate::modpack::PackRef> {
+        use crate::modpack::PackRef;
+        match (&self.modrinth_project_id, &self.ftb_pack) {
+            (Some(project_id), _) => {
+                Some(PackRef::Modrinth { project_id: project_id.clone(), version_id: self.modrinth_version_id.clone() })
+            }
+            (None, Some(ftb)) => Some(PackRef::Ftb(ftb.clone())),
+            (None, None) => None,
+        }
+    }
+
+    pub fn set_pack_version(&mut self, version_id: &str) {
+        match &mut self.ftb_pack {
+            Some(ftb) if self.modrinth_project_id.is_none() => {
+                if let Ok(id) = version_id.parse() {
+                    ftb.version_id = id;
+                }
+            }
+            _ => self.modrinth_version_id = Some(version_id.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -698,6 +732,7 @@ fn auto_detect_config(dir: &std::path::Path) -> Option<InstanceConfig> {
             port,
             modrinth_project_id: None,
             modrinth_version_id: None,
+            ftb_pack: None,
         },
         ServerConfig {
             path: dir.to_path_buf(),

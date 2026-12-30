@@ -17,11 +17,13 @@ mod players;
 mod datapack_mgr;
 mod mod_mgr;
 mod modpack;
+mod pack_update;
 mod restart;
 mod scheduler;
 mod setup;
 mod sse;
 mod state;
+mod update;
 mod whitelist;
 
 use std::net::SocketAddr;
@@ -155,8 +157,6 @@ async fn main() {
         .route("/api/instances/{id}/mods/updates", get(api::get_mod_updates))
         .route("/api/instances/{id}/mods/search", get(api::search_mods_for_instance))
         .route("/api/instances/{id}/mods/add", post(api::add_mod_to_instance))
-        .route("/api/instances/{id}/mods/update-all", post(api::update_all_mods))
-        .route("/api/instances/{id}/mods/{project_id}/update", post(api::update_single_mod))
         .route("/api/instances/{id}/mods/files/{filename}", axum::routing::delete(api::remove_mod))
         .route("/api/instances/{id}/mods/files/{filename}/enable", post(api::enable_mod))
         .route("/api/instances/{id}/mods/files/{filename}/disable", post(api::disable_mod))
@@ -164,9 +164,7 @@ async fn main() {
         .route("/api/instances/{id}/datapacks/updates", get(api::get_datapack_updates))
         .route("/api/instances/{id}/datapacks/search", get(api::search_datapacks_for_instance))
         .route("/api/instances/{id}/datapacks/add", post(api::add_datapack_to_instance))
-        .route("/api/instances/{id}/datapacks/update-all", post(api::update_all_datapacks))
-        .route("/api/instances/{id}/datapacks/{project_id}/update", post(api::update_single_datapack))
-        .route("/api/instances/{id}/update-version", post(api::update_server_version))
+        .route("/api/instances/{id}/update", get(api::get_update).post(api::start_update).delete(api::cancel_update))
         .route("/api/instances/{id}/update-version/mods", get(api::check_version_mods))
         .route("/api/instances/{id}/crash-report", get(api::get_crash_report))
         .route("/api/instances/{id}/files", get(api::list_files))
@@ -177,7 +175,8 @@ async fn main() {
         .route("/api/instances/{id}/playerdata/{uuid}/move-to-spawn", post(api::move_player_to_spawn))
         .route("/api/instances/{id}/files/content", get(api::read_file).put(api::write_file))
         .route("/api/instances/{id}/modpack/versions", get(api::get_modpack_versions))
-        .route("/api/instances/{id}/modpack/update", post(api::update_modpack))
+        .route("/api/instances/{id}/modpack/preview", get(api::preview_modpack_update))
+        .route("/api/instances/{id}/modpack/ftb", post(api::set_ftb_pack))
         .route("/api/whitelist", get(api::get_whitelist).post(api::add_to_whitelist))
         .route("/api/whitelist/{name}", axum::routing::delete(api::remove_from_whitelist))
         .route("/api/bans/players", get(api::get_banned_players).post(api::ban_player))

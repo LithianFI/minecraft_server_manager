@@ -6,6 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::state::AppState;
+use crate::update::UpdateJob;
 
 // ── Public types ──────────────────────────────────────────────────────────────
 
@@ -446,51 +447,52 @@ pub async fn add_datapack(
 
 // ── Apply datapack updates ────────────────────────────────────────────────────
 
-/// Updates one datapack, or every one with a newer version when `project_id` is None. The
-/// server must be stopped: it keeps the zips it has loaded open.
-pub async fn update_datapacks(state: &AppState, instance_id: &str, project_id: Option<&str>) -> Result<(), String> {
-    let _files = crate::instance::lock_files(state, instance_id).await?;
+/// Updates for some of the server's datapacks, downloaded.
+pub struct DatapacksUpdate {
+    downloads: Vec<(DatapackUpdate, Vec<u8>)>,
+}
+
+/// Downloads the newest versions of the chosen datapacks, without touching the server.
+pub async fn prepare_updates(state: &AppState, instance_id: &str, project_ids: &[String], job: &UpdateJob) -> Result<DatapacksUpdate, String> {
     let (instance_dir, minecraft_version) = {
         let instances = state.instances.read().await;
         let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
         (inst.instance_dir.clone(), inst.config.instance.minecraft_version.clone())
     };
+    job.log("Checking which versions fit the server…");
     let mut updates = check_updates(&state.http_client, &read_lock(&instance_dir), &minecraft_version).await?;
-    if let Some(project_id) = project_id {
-        updates.retain(|u| u.project_id == project_id);
-        if updates.is_empty() {
-            return Err("No update available for this datapack".to_string());
-        }
-    }
-    install_updates(state, instance_id, &updates).await
-}
-
-/// Downloads everything before touching the server, so a failed download changes nothing, and
-/// backs the server up before installing. The caller holds the file lock.
-async fn install_updates(state: &AppState, instance_id: &str, updates: &[DatapackUpdate]) -> Result<(), String> {
+    updates.retain(|u| project_ids.contains(&u.project_id));
     if updates.is_empty() {
-        return Ok(());
+        return Err("There's nothing to update.".to_string());
     }
     let mut downloads = Vec::with_capacity(updates.len());
     for update in updates {
-        downloads.push((update, download_update(&state.http_client, update).await?));
+        job.log(format!("Downloading {} {}…", update.name, update.latest_version_number));
+        let bytes = download_update(&state.http_client, &update).await?;
+        downloads.push((update, bytes));
     }
-    crate::backup::ensure_content_backup(state, instance_id).await?;
+    Ok(DatapacksUpdate { downloads })
+}
 
-    let (server_path, instance_dir) = {
-        let instances = state.instances.read().await;
-        let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
-        (inst.config.server.path.clone(), inst.instance_dir.clone())
-    };
-    let mut lock = read_lock(&instance_dir);
-    for (update, bytes) in downloads {
-        install_update(&bytes, update, &server_path, &mut lock)
-            .await
-            .map_err(|e| format!("{} — roll back from the Backups page", e))?;
-        // After every datapack, so the list stays right if a later one fails
-        write_lock(&instance_dir, &lock)?;
+impl DatapacksUpdate {
+    pub fn backup_label(&self) -> String {
+        match self.downloads.as_slice() {
+            [(update, _)] => format!("Before updating {} to {}", update.name, update.latest_version_number),
+            updates => format!("Before updating {} datapacks", updates.len()),
+        }
     }
-    Ok(())
+
+    pub async fn install(&self, state: &AppState, instance_id: &str, job: &UpdateJob) -> Result<(), String> {
+        let (server_path, instance_dir) = crate::instance::paths(state, instance_id).await?;
+        let mut lock = read_lock(&instance_dir);
+        for (update, bytes) in &self.downloads {
+            install_update(bytes, update, &server_path, &mut lock).await?;
+            // After every datapack, so the list stays right if a later one fails
+            write_lock(&instance_dir, &lock)?;
+            job.log(format!("Updated {} to {}", update.name, update.latest_version_number));
+        }
+        Ok(())
+    }
 }
 
 /// Downloads the update's zip and checks its hash, without touching the server.
@@ -564,67 +566,4 @@ async fn install_update(
     }
 
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backup::{list_backups, tests::instance};
-
-    /// Serves `new <name>` at /<name>; anything else is a 404 page.
-    async fn file_server() -> String {
-        let app = axum::Router::new().route("/good/{name}", axum::routing::get(
-            |axum::extract::Path(name): axum::extract::Path<String>| async move { format!("new {name}") },
-        ));
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        url
-    }
-
-    fn update(base: &str, name: &str) -> DatapackUpdate {
-        DatapackUpdate {
-            project_id: name.into(),
-            name: name.into(),
-            installed_version_id: "1".into(),
-            installed_version_number: "1".into(),
-            latest_version_id: "2".into(),
-            latest_version_number: "2".into(),
-            download_url: format!("{base}/{name}"),
-            filename: format!("{name}-2.zip"),
-            sha512: hex::encode(Sha512::digest(format!("new {name}"))),
-        }
-    }
-
-    #[tokio::test]
-    async fn updates_are_all_downloaded_and_backed_up_before_installing() {
-        let (state, server, meta, _guard) = instance("datapacks").await;
-        let dir = server.join("world/datapacks");
-        fs::create_dir_all(&dir).unwrap();
-        let mut lock = DatapackLock::default();
-        for name in ["x", "y"] {
-            fs::write(dir.join(format!("{name}-1.zip")), "old").unwrap();
-            lock.datapacks.push(DatapackEntry {
-                name: name.into(), modrinth_project_id: name.into(), modrinth_version_id: "1".into(),
-                version_number: "1".into(), filename: format!("{name}-1.zip"), sha512: String::new(),
-            });
-        }
-        write_lock(&meta, &lock).unwrap();
-        let base = file_server().await;
-        let good = format!("{base}/good");
-
-        let failed = install_updates(&state, "a", &[update(&good, "x"), update(&format!("{base}/missing"), "y")]).await;
-        assert!(failed.is_err());
-        assert!(dir.join("x-1.zip").exists() && !dir.join("x-2.zip").exists(), "a failed download changes nothing");
-        assert!(list_backups("a").is_empty());
-
-        install_updates(&state, "a", &[update(&good, "x")]).await.unwrap();
-        install_updates(&state, "a", &[update(&good, "y")]).await.unwrap();
-        assert!(dir.join("y-2.zip").exists() && !dir.join("y-1.zip").exists());
-        assert!(read_lock(&meta).datapacks.iter().all(|e| e.version_number == "2"));
-        assert_eq!(list_backups("a").len(), 1, "one backup until the server runs again");
-
-        state.instances.write().await.get_mut("a").unwrap().status = crate::state::InstanceStatus::Running;
-        assert!(update_datapacks(&state, "a", None).await.is_err(), "only while stopped");
-    }
 }

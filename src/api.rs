@@ -11,11 +11,12 @@ use crate::{
     backup::{self, BackupInfo},
     ban,
     ban::{BannedIp, BannedPlayer},
-    config::{data_dir, BackupConfig, DiscordNotifyConfig, InstanceConfig, InstanceMeta, RestartConfig, ServerConfig},
+    config::{data_dir, BackupConfig, DiscordNotifyConfig, FtbPack, InstanceConfig, InstanceMeta, RestartConfig, ServerConfig},
     datapack_mgr,
     datapack_mgr::{DatapackEntry, DatapackSearchHit, DatapackUpdate},
-    ftb, instance, instance_admin, mod_mgr, modpack, restart, setup, whitelist,
+    ftb, instance, instance_admin, mod_mgr, modpack, pack_update, restart, setup, update, whitelist,
     mod_mgr::{ModEntry, ModSearchHit, ModUpdate},
+    update::{UpdateRequest, UpdateStatus},
     whitelist::WhitelistEntry,
     state::{AppState, InstanceInfo, InstanceStatus, LogLine, WsEvent},
 };
@@ -242,6 +243,7 @@ pub async fn add_instance(
             port: req.port,
             modrinth_project_id: None,
             modrinth_version_id: None,
+            ftb_pack: None,
         },
         ServerConfig {
             path: server_path.clone(),
@@ -503,10 +505,18 @@ pub async fn get_crash_report(
     crate::crash::read_report(&server_path, &file).map_err(|e| err(StatusCode::NOT_FOUND, e))
 }
 
+#[derive(Serialize)]
+pub struct AvailableModUpdate {
+    #[serde(flatten)]
+    pub update: ModUpdate,
+    /// The mod is part of the server's modpack, which updates it itself
+    pub from_pack: bool,
+}
+
 pub async fn get_mod_updates(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-) -> ApiResult<Json<Vec<ModUpdate>>> {
+) -> ApiResult<Json<Vec<AvailableModUpdate>>> {
     let (instance_dir, mc_version, loader) = {
         let instances = state.instances.read().await;
         let inst = instances
@@ -522,27 +532,11 @@ pub async fn get_mod_updates(
     let updates = mod_mgr::check_updates(&state.http_client, &lock, &mc_version, &loader)
         .await
         .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(Json(updates))
-}
-
-pub async fn update_single_mod(
-    State(state): State<Arc<AppState>>,
-    Path((id, project_id)): Path<(String, String)>,
-) -> ApiResult<StatusCode> {
-    run_to_completion(async move { mod_mgr::update_mods(&state, &id, Some(&project_id)).await })
-        .await
-        .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
-}
-
-pub async fn update_all_mods(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> ApiResult<StatusCode> {
-    run_to_completion(async move { mod_mgr::update_mods(&state, &id, None).await })
-        .await
-        .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
+    let from_pack = pack_update::pack_projects(&state, &id).await.unwrap_or_else(|e| {
+        tracing::warn!("Couldn't tell which mods of '{}' come from its modpack: {}", id, e);
+        Default::default()
+    });
+    Ok(Json(updates.into_iter().map(|update| AvailableModUpdate { from_pack: from_pack.contains(&update.project_id), update }).collect()))
 }
 
 // ── Mod search + add ──────────────────────────────────────────────────────────
@@ -716,48 +710,38 @@ pub async fn add_datapack_to_instance(
     Ok(Json(entry))
 }
 
-pub async fn update_single_datapack(
-    State(state): State<Arc<AppState>>,
-    Path((id, project_id)): Path<(String, String)>,
-) -> ApiResult<StatusCode> {
-    run_to_completion(async move { datapack_mgr::update_datapacks(&state, &id, Some(&project_id)).await })
-        .await
-        .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
-}
-
-pub async fn update_all_datapacks(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<String>,
-) -> ApiResult<StatusCode> {
-    run_to_completion(async move { datapack_mgr::update_datapacks(&state, &id, None).await })
-        .await
-        .map(|_| StatusCode::NO_CONTENT)
-        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
-}
-
 // ── Version update ────────────────────────────────────────────────────────────
 
 #[derive(Deserialize)]
-pub struct UpdateVersionRequest {
-    pub minecraft_version: String,
-    pub loader_version: String,
+pub struct StartUpdateRequest {
+    #[serde(flatten)]
+    pub update: UpdateRequest,
+    /// How long players are warned before the server stops
+    #[serde(default)]
+    pub warning_secs: u64,
 }
 
-pub async fn update_server_version(
+pub async fn start_update(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(req): Json<UpdateVersionRequest>,
+    Json(req): Json<StartUpdateRequest>,
 ) -> ApiResult<StatusCode> {
-    if req.minecraft_version.trim().is_empty() || req.loader_version.trim().is_empty() {
-        return Err(err(StatusCode::BAD_REQUEST, "minecraft_version and loader_version are required"));
-    }
-    let exists = state.instances.read().await.contains_key(&id);
-    if !exists {
-        return Err(err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)));
-    }
-    tokio::spawn(setup::update_server_version(state, id, req.minecraft_version, req.loader_version));
-    Ok(StatusCode::ACCEPTED)
+    update::start(state, &id, req.update, req.warning_secs)
+        .await
+        .map(|_| StatusCode::ACCEPTED)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
+}
+
+/// The current or last update since MSM started, or null.
+pub async fn get_update(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Json<Option<UpdateStatus>> {
+    Json(update::status(&state, &id).await)
+}
+
+pub async fn cancel_update(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    update::cancel(&state, &id)
+        .await
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| err(StatusCode::CONFLICT, e))
 }
 
 #[derive(Deserialize)]
@@ -940,40 +924,58 @@ pub async fn get_modpack_versions(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<modpack::PackVersions>> {
-    let (project_id, installed) = {
+    let pack = {
         let instances = state.instances.read().await;
         let inst = instances
             .get(&id)
             .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
-        let meta = &inst.config.instance;
-        let project_id = meta.modrinth_project_id.clone().ok_or_else(|| {
-            err(StatusCode::BAD_REQUEST, "This instance wasn't imported from a Modrinth modpack")
-        })?;
-        (project_id, meta.modrinth_version_id.clone())
+        inst.config.instance.pack().ok_or_else(|| {
+            err(StatusCode::BAD_REQUEST, "MSM doesn't know which modpack this server uses")
+        })?
     };
-    modpack::list_pack_versions(&state.http_client, &project_id, installed)
+    pack.list_versions(&state.http_client)
         .await
         .map(Json)
         .map_err(|e| err(StatusCode::BAD_GATEWAY, e))
 }
 
 #[derive(Deserialize)]
-pub struct UpdateModpackRequest {
+pub struct PackPreviewQuery {
     pub version_id: String,
     /// Needed only for packs imported before MSM recorded the installed version
     pub installed_version_id: Option<String>,
 }
 
-pub async fn update_modpack(
+/// What a modpack update would change, shown before updating.
+pub async fn preview_modpack_update(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
-    Json(req): Json<UpdateModpackRequest>,
+    Query(q): Query<PackPreviewQuery>,
+) -> ApiResult<Json<pack_update::PackPlan>> {
+    let installed = modpack::installed_pack_version(&state, &id, q.installed_version_id)
+        .await
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    pack_update::compare(&state, &id, &installed, &q.version_id)
+        .await
+        .map(|(plan, _, _)| Json(plan))
+        .map_err(|e| err(StatusCode::BAD_GATEWAY, e))
+}
+
+/// Records which FTB pack a server was made from, for servers imported before MSM did that.
+pub async fn set_ftb_pack(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Json(pack): Json<FtbPack>,
 ) -> ApiResult<StatusCode> {
-    if !state.instances.read().await.contains_key(&id) {
-        return Err(err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)));
+    let versions = ftb::list_pack_versions(&state.http_client, &pack).await.map_err(|e| err(StatusCode::BAD_GATEWAY, e))?;
+    if !versions.versions.iter().any(|v| v.id == pack.version_id.to_string()) {
+        return Err(err(StatusCode::BAD_REQUEST, "That pack has no such version"));
     }
-    tokio::spawn(modpack::update_modpack(state, id, req.version_id, req.installed_version_id));
-    Ok(StatusCode::ACCEPTED)
+    update_config(&state, &id, |config| config.instance.ftb_pack = Some(pack)).await?;
+    if let Some(inst) = state.instances.read().await.get(&id) {
+        let _ = state.log_tx.send(WsEvent::InstanceUpdated { instance: InstanceInfo::from(inst) });
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ── Setup (loader installer) ───────────────────────────────────────────────────

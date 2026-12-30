@@ -69,7 +69,6 @@ async fn claim_start(state: &AppState, instance_id: &str, kind: StartKind) -> Re
             return Err(FILES_IN_USE.to_string());
         }
         inst.run_id += 1;
-        inst.content_backup = None;
         inst.status = InstanceStatus::Starting;
         inst.started_at = Some(chrono::Utc::now());
         inst.players.clear();
@@ -103,11 +102,29 @@ pub async fn lock_files(state: &AppState, instance_id: &str) -> Result<tokio::sy
     Ok(guard)
 }
 
+/// The instance's server folder and its own MSM folder.
+pub async fn paths(state: &AppState, instance_id: &str) -> Result<(PathBuf, PathBuf), String> {
+    let instances = state.instances.read().await;
+    let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+    Ok((inst.config.server.path.clone(), inst.instance_dir.clone()))
+}
+
 /// Refuses while an update, restore, copy or backup is working on the server's files.
 pub async fn ensure_files_free(state: &AppState, instance_id: &str) -> Result<(), String> {
     let instances = state.instances.read().await;
     let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
     inst.file_lock.try_lock().map(drop).map_err(|_| FILES_IN_USE.to_string())
+}
+
+/// Forgets a crash, once the files that caused it have been rolled back.
+pub async fn clear_crash(state: &AppState, instance_id: &str) {
+    {
+        let mut instances = state.instances.write().await;
+        let Some(inst) = instances.get_mut(instance_id).filter(|i| i.status == InstanceStatus::Crashed) else { return };
+        inst.last_crash = None;
+    }
+    let _ = state.log_tx.send(WsEvent::CrashCleared { instance_id: instance_id.to_string() });
+    set_status(state, instance_id, InstanceStatus::Stopped).await;
 }
 
 /// Waits for a backup of the crashed server to finish, so it doesn't cancel the auto-restart.
@@ -773,7 +790,11 @@ pub(crate) mod tests {
             login_limiter: Default::default(),
             client_packs: Default::default(),
             discord_notify: Default::default(),
-            http_client: reqwest::Client::new(),
+            // Only local servers can be reached: tests must not depend on the internet
+            http_client: reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all("http://127.0.0.1:9").unwrap().no_proxy(reqwest::NoProxy::from_string("127.0.0.1")))
+                .build()
+                .unwrap(),
             metrics_db: crate::metrics_db::MetricsDb::open_memory(),
         });
         (state, dir)
