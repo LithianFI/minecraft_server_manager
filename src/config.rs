@@ -276,6 +276,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn write_jar(path: &std::path::Path, entry: &str, text: &str) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        zip.start_file(entry, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(text.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+
+    #[test]
+    fn detects_fabric_versions_from_jars() {
+        let dir = std::env::temp_dir().join(format!("msm-fabric-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("run.sh"), "exec java -jar fabric-server-launch.jar \"$@\"\n").unwrap();
+        // As recorded by Add Existing, which assumes NeoForge
+        let mut m = InstanceMeta {
+            name: "x".into(), display_name: None, minecraft_version: "1.21.1".into(),
+            loader: Some("neoforge".into()), loader_version: None, port: 25565,
+            modrinth_project_id: None, modrinth_version_id: None,
+        };
+
+        // Unreadable versions still correct the loader, once
+        assert!(fill_loader_from_run_sh(&mut m, &dir));
+        assert_eq!((m.loader.as_deref(), m.loader_version.as_deref()), (Some("fabric"), None));
+        assert!(!fill_loader_from_run_sh(&mut m, &dir));
+
+        // The version is split across a wrapped manifest line
+        write_jar(&dir.join(FABRIC_LAUNCH_JAR), "META-INF/MANIFEST.MF",
+            "Manifest-Version: 1.0\r\nClass-Path: libraries/org/ow2/asm/asm/9.7/asm-9.7.jar libraries/net/fabricmc/fabric-loader/0.1\r\n 6.5/fabric-loader-0.16.5.jar\r\n");
+        write_jar(&dir.join("server.jar"), "version.json", r#"{"id": "1.21.1", "name": "1.21.1"}"#);
+        assert!(fill_loader_from_run_sh(&mut m, &dir));
+        assert_eq!(m.loader_version.as_deref(), Some("0.16.5"));
+
+        // As recorded by auto-discovery in older MSM versions
+        m.minecraft_version = UNKNOWN_VERSION.into();
+        assert!(fill_loader_from_run_sh(&mut m, &dir));
+        assert_eq!(m.minecraft_version, "1.21.1");
+        assert!(!fill_loader_from_run_sh(&mut m, &dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn rejects_misspelt_web_keys() {
         assert!(toml::from_str::<GlobalConfig>("[web]\npasword = \"x\"\n").is_err());
@@ -589,7 +629,7 @@ pub async fn load_instance_dir(path: &std::path::Path) -> Option<(String, crate:
         }
         config
     } else {
-        // Auto-detect: only import if this looks like a NeoForge/Forge server
+        // Auto-detect: only import if this has a run.sh
         let auto = auto_detect_config(path)?;
         if let Err(e) = auto.save(path) {
             tracing::warn!("Auto-detected '{}', but: {}", id, e);
@@ -637,7 +677,7 @@ fn auto_detect_config(dir: &std::path::Path) -> Option<InstanceConfig> {
     let loader_info = detect_loader_info(dir);
     let minecraft_version = loader_info.as_ref()
         .map(|i| i.minecraft_version.clone())
-        .unwrap_or_else(|| "unknown".to_string());
+        .unwrap_or_else(|| UNKNOWN_VERSION.to_string());
     let loader = loader_info.as_ref().map(|i| i.loader.clone());
     let loader_version = loader_info.as_ref().and_then(|i| i.loader_version.clone());
 
@@ -678,20 +718,30 @@ pub(crate) fn repair_minecraft_version(meta: &mut InstanceMeta) -> Option<String
 }
 
 /// Servers added without a loader version (Add Existing doesn't ask for one) were shared as
-/// vanilla packs. Fills loader and version in from the server's run.sh; returns whether it did.
+/// vanilla packs. Fills in loader and version, and a Minecraft version that couldn't be detected
+/// before, from the server's files; returns whether anything changed.
 pub(crate) fn fill_loader_from_run_sh(meta: &mut InstanceMeta, server_dir: &std::path::Path) -> bool {
-    if meta.loader_version.is_some() {
+    let is_minecraft_unknown = meta.minecraft_version == UNKNOWN_VERSION;
+    if meta.loader_version.is_some() && !is_minecraft_unknown {
         return false;
     }
-    match detect_loader_info(server_dir) {
-        Some(LoaderInfo { loader, loader_version: Some(v), .. }) => {
-            meta.loader = Some(loader);
-            meta.loader_version = Some(v);
-            true
-        }
-        _ => false,
+    let Some(info) = detect_loader_info(server_dir) else { return false };
+
+    let mut changed = false;
+    if meta.loader_version.is_none() {
+        changed = info.loader_version.is_some() || meta.loader.as_ref() != Some(&info.loader);
+        meta.loader = Some(info.loader);
+        meta.loader_version = info.loader_version;
     }
+    if is_minecraft_unknown && info.minecraft_version != UNKNOWN_VERSION {
+        meta.minecraft_version = info.minecraft_version;
+        changed = true;
+    }
+    changed
 }
+
+const UNKNOWN_VERSION: &str = "unknown";
+const FABRIC_LAUNCH_JAR: &str = "fabric-server-launch.jar";
 
 struct LoaderInfo {
     minecraft_version: String,
@@ -699,7 +749,7 @@ struct LoaderInfo {
     loader_version: Option<String>,
 }
 
-/// Detect MC version, loader, and loader version from run.sh.
+/// Detect MC version, loader, and loader version from run.sh and the jars it starts.
 /// Supports NeoForge, Forge, and Fabric.
 fn detect_loader_info(dir: &std::path::Path) -> Option<LoaderInfo> {
     let run_sh = std::fs::read_to_string(dir.join("run.sh")).ok()?;
@@ -745,16 +795,41 @@ fn detect_loader_info(dir: &std::path::Path) -> Option<LoaderInfo> {
         });
     }
 
-    // Fabric fallback: run.sh references fabric-server-launch.jar
-    if run_sh.contains("fabric-server-launch.jar") {
+    // Fabric installer: the jar's name has no versions, so look inside the jars
+    if run_sh.contains(FABRIC_LAUNCH_JAR) {
         return Some(LoaderInfo {
-            minecraft_version: "unknown".to_string(),
+            minecraft_version: minecraft_version_from_jar(&dir.join("server.jar"))
+                .unwrap_or_else(|| UNKNOWN_VERSION.to_string()),
             loader: "fabric".to_string(),
-            loader_version: None,
+            loader_version: fabric_loader_from_jar(&dir.join(FABRIC_LAUNCH_JAR)),
         });
     }
 
     None
+}
+
+fn read_jar_entry(jar: &std::path::Path, name: &str) -> Option<String> {
+    use std::io::Read;
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(jar).ok()?).ok()?;
+    let mut text = String::new();
+    archive.by_name(name).ok()?.read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
+/// Mojang's server jar names its version in version.json (Minecraft 1.14 and newer).
+fn minecraft_version_from_jar(jar: &std::path::Path) -> Option<String> {
+    let version: serde_json::Value = serde_json::from_str(&read_jar_entry(jar, "version.json")?).ok()?;
+    Some(version.get("id")?.as_str()?.to_string())
+}
+
+/// The launch jar's Class-Path lists the loader as `libraries/net/fabricmc/fabric-loader/<version>/…`.
+/// Fabric Loader 0.12.5 and older has no Class-Path, so its version stays unknown.
+fn fabric_loader_from_jar(jar: &std::path::Path) -> Option<String> {
+    // Manifest lines wrap at 72 bytes; continuation lines start with a space
+    let manifest = read_jar_entry(jar, "META-INF/MANIFEST.MF")?.replace("\r\n", "\n").replace("\n ", "");
+    let (_, after) = manifest.split_once("net/fabricmc/fabric-loader/")?;
+    let (version, _) = after.split_once('/')?;
+    Some(version.to_string())
 }
 
 /// If server files and MSM metadata share the same directory (the old layout),

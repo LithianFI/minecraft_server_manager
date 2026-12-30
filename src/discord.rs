@@ -311,7 +311,7 @@ async fn players(ctx: Context<'_>) -> Result<(), Error> {
 }
 
 /// Trigger a backup of the running instance
-#[poise::command(slash_command)]
+#[poise::command(slash_command, rename = "backup")]
 async fn backup_cmd(ctx: Context<'_>) -> Result<(), Error> {
     let state = ctx.data().state.clone();
     let Some((id, display)) = running_instance(&state).await else {
