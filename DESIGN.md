@@ -2,7 +2,7 @@
 
 ## Overview
 
-A Rust binary that manages multiple Minecraft server instances and serves a local web UI. The binary runs in a terminal (or as a systemd service), auto-opens `http://localhost:8080` in the browser, and streams live updates via Server-Sent Events. Targets a small group of friends who rotate between 3–4 modded (NeoForge) servers, with Discord integration for remote control.
+A Rust binary that manages multiple Minecraft server instances and serves a local web UI. The binary runs in a terminal (or as a systemd service), auto-opens `http://localhost:8080` in the browser, and streams live updates via Server-Sent Events. Targets a small group of friends who rotate between 3–4 modded (NeoForge, Forge or Fabric) servers, with Discord integration for remote control.
 
 ---
 
@@ -32,7 +32,7 @@ A Rust binary that manages multiple Minecraft server instances and serves a loca
 | Frontend | Plain HTML + CSS + JS | No build step, no Node/npm, embedded via `include_str!` |
 | Live updates | Server-Sent Events | One-directional server→browser stream; browser auto-reconnects |
 | Discord bot | `poise` + `serenity` crates | Runs as a tokio task in the same process |
-| Mod API | Modrinth API | NeoForge-native, no API key needed for reads |
+| Mod API | Modrinth API | Covers NeoForge, Forge and Fabric mods, no API key needed for reads |
 | Config | TOML | Human-readable, easy to hand-edit |
 | Async runtime | Tokio | Shared by axum, serenity, and all background tasks |
 
@@ -146,12 +146,12 @@ port = 8080   # optional, defaults to 8080
 name = "Survival"
 display_name = "Survival SMP"
 minecraft_version = "1.21.1"
-loader = "neoforge"
+loader = "neoforge"             # or "forge" / "fabric"
 loader_version = "21.1.172"
 port = 25565
 
 [server]
-# Path to the server directory containing run.sh (NeoForge-generated).
+# Path to the server directory containing run.sh.
 # Can be absolute or relative to this msm.toml file.
 path = "./server"
 
@@ -162,7 +162,7 @@ keep_count = 10                  # delete oldest when exceeded
 world_only = false               # true = only world dirs, false = full server dir
 ```
 
-> NeoForge is started via its generated `run.sh`. JVM args are set through `JAVA_TOOL_OPTIONS` env var if the user wants overrides, but this is not required — the defaults in `run.sh` are usually fine.
+> Servers are started via `run.sh`: NeoForge and Forge (1.17+) installers generate it, and MSM writes one for Fabric. JVM args are set through `JAVA_TOOL_OPTIONS` env var if the user wants overrides, but this is not required — the defaults in `run.sh` are usually fine.
 
 ### `instances/<name>/mods.lock.toml`
 
@@ -325,4 +325,4 @@ Starting, stopping, restarting and switching show their progress in a dialog dri
 - [ ] RAM and TPS metrics (parsed from logs + `/proc`)
 - [ ] Metrics display on instance cards and detail view
 - [ ] `JAVA_TOOL_OPTIONS` passthrough for JVM arg overrides
-- [ ] Instance creation wizard (NeoForge installer automation)
+- [ ] Instance creation wizard (NeoForge, Forge and Fabric installer automation)

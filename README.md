@@ -1,15 +1,17 @@
 # Minecraft Server Manager
 
-A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard for managing NeoForge server instances, with an optional Discord bot for remote control.
+A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard for managing NeoForge, Forge and Fabric servers, with an optional Discord bot for remote control.
 
 ## Features
 
 ### Instance Management
-- Run multiple NeoForge server instances (one active at a time, switch between them)
+- NeoForge, Forge (Minecraft 1.17 and newer) and Fabric servers; Quilt isn't supported
+- Keep as many servers as you like and switch between them (one runs at a time)
+- Create a server from scratch, from a Modrinth or FTB modpack, or from a server folder you already have
 - Auto-discovery: drop a server folder into `~/.local/share/msm/instances/` and it appears automatically
 - Per-instance Java version override (useful when different modpacks need different JVM versions)
 - Per-instance max RAM (`-Xmx`) from the Java settings, applied on next server start
-- NeoForge / Minecraft version updater — runs the installer in-place with live progress output
+- Loader / Minecraft version updater — runs the installer in-place with live progress output, then test-starts the server; if it crashes, older builds of the loader are tried until one starts
 - Duplicate a stopped server — files, mods, config and world — e.g. to try a pack update on a copy first (player mod sharing starts off on the copy)
 - Delete a stopped server, optionally with its server files and backups (refuses to delete a folder another instance uses)
 
@@ -18,25 +20,30 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Overview page per server: who is online, TPS and memory now, charts, and recent starts, stops and crashes
 - Start, stop, restart or switch servers with step-by-step progress; anything that would disconnect players asks first
 - A server's own `server-icon.png` is used as its icon in the dashboard
-- Real-time console log with level filtering (All / Info / Warn / Error) and free-text search
-- Live player list, TPS, and RAM metrics
+- Real-time console log with level filtering (All / Info / Warn / Error) and free-text search, plus your own quick-command buttons
+- Live player list, TPS, memory and CPU, with charts for the last hour, day or week (TPS on Fabric needs Minecraft 1.20.3 or newer)
 - Server properties editor (preserves comments and ordering in `server.properties`)
 - Config file editor for `config/`, `defaultconfigs/`, `kubejs/` and the world's `serverconfig/` (text files only; saves are atomic)
 - Players page: every player with saved data, their last position, a read-only inventory / ender chest view, and "Move to spawn" for players stuck somewhere (server must be stopped; the old player file is kept as `.msm-bak`)
+- Kick players and make or remove operators
 - Setup wizard for new instances — pick NeoForge, Forge or Fabric, then choose the Minecraft and loader versions from dropdowns
+- Disk usage per server
 
 ### Backups
 - zstd-compressed tar archives
+- Scheduled backups while the server is running (daily at 03:00 unless you set another cron schedule), or on demand
 - Configurable retention (keep N most recent backups)
 - World-only or full-server backup
 - Restore from any listed backup — the server is made to match the backup exactly (files added since are removed), and MSM's version/loader/Java settings are put back too
 - Every modpack or loader update first takes a full, labelled backup that's kept outside the normal rotation (newest 3), with a one-click **Roll back** on the Backups page
 
-### Mods & modpacks
+### Mods, datapacks & modpacks
+- Import modpacks from Modrinth or FTB
 - Scans installed mods and checks Modrinth for updates
 - One-click update for individual mods or all at once
 - Moving a server to a newer Minecraft version brings its mods along: MSM first shows which mods have a matching version, which don't yet (they get disabled, not deleted) and which it can't check, then updates everything in one go. Libraries the new versions require are installed with them
 - Add mods from Modrinth (with a warning for client-only mods); disable, re-enable or remove any mod
+- Add datapacks from Modrinth and keep them up to date
 - Update an imported Modrinth modpack to a newer version: full backup first, stale pack files removed, your own mods kept
 - [Share the server's mods with players](#sharing-mods-with-players): a join page with a self-updating Prism Launcher instance and a `.mrpack` download
 
@@ -45,9 +52,12 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Player and IP ban management synced across all instances
 - Mojang UUID lookup by username
 
-### Crash Recovery & Scheduled Restarts
+### Crash Recovery, Schedules & Alerts
 - Auto-restart on crash with configurable max attempts and delay
+- Crash summary in the dashboard and on Discord: what went wrong and which mods are suspected
 - Cron-based scheduled restarts with in-game countdown warnings (5 min / 1 min / 30 s / 10 s)
+- Console commands sent at a fixed interval while the server runs
+- Discord alerts when TPS stays low or memory use is high
 
 ### Discord Bot
 | Command | Description |
@@ -59,18 +69,32 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 | `/restart` | Restart with a 30 s in-game warning |
 | `/switch <instance>` | Stop current and start another instance |
 | `/players` | List online players |
+| `/lastdeath <player>` | Show where a player last died |
+| `/seed` | Show the running server's world seed |
+| `/mods` | List the installed mods with versions and Modrinth links |
 | `/backup` | Trigger a backup of the running instance |
 | `/cmd <command>` | Send a command to the server console |
 | `/ip` | Show the server's current public IP address |
 | `/modpack [instance]` | Get the server's modpack: the `.mrpack` for any launcher, plus the self-updating Prism instance when `public_url` is set (reply visible only to you) |
 
-The bot also posts notifications to a configured channel when servers start, stop, crash, players join/leave, or backups complete.
+The bot also posts notifications to a configured channel when servers start, stop or crash, backups finish or fail, mods or datapacks are installed, and health alerts fire. Choose which ones under **Discord** in the dashboard.
 
 ## Requirements
 
-- Rust (stable, edition 2024)
+To run MSM directly (with [Docker](#docker), everything is included in the image):
+
+- Linux
+- Rust 1.89 or newer and a C compiler, to build it
 - Java — whichever version your modpack requires (configurable per instance)
-- A NeoForge server installation (the setup wizard can create one)
+
+MSM starts servers through the `run.sh` in their folder. NeoForge and Forge 1.17+ installers create it, and MSM writes one for the Fabric servers it installs. For an existing Fabric server without one, add:
+
+```bash
+#!/usr/bin/env bash
+exec java -jar fabric-server-launch.jar "$@"
+```
+
+MSM sets `eula=true` in `eula.txt` when it starts a server, so by using it you accept the [Minecraft EULA](https://www.minecraft.net/eula).
 
 ## Installation
 
@@ -136,7 +160,7 @@ Every secret and the port can also be set through environment variables, which o
 | `MSM_DISCORD_GUILD_ID` | `[discord] guild_id` |
 | `MSM_DISCORD_CHANNEL_ID` | `[discord] channel_id` |
 
-MSM refuses to start if `config.toml` can't be parsed or contains an unknown key in `[web]`, so a typo can't silently disable the password.
+MSM refuses to start if `config.toml` can't be parsed or contains an unknown section or an unknown key in `[web]`, so a typo can't silently disable the password.
 
 ### Discord bot
 
@@ -158,16 +182,22 @@ channel_id = 123456789012345678
 
 **Option A — Setup wizard:** open the dashboard, click **Add server** and choose **New server**. Pick a loader and versions; the server is installed to `~/.local/share/msm/servers/<name>/` unless you enter a different directory.
 
-**Option B — Auto-discovery:** copy an existing NeoForge server folder into `~/.local/share/msm/instances/`. The manager will detect it on the next scan (within 30 seconds) and generate an `msm.toml` from `run.sh` and `server.properties` automatically.
+**Option B — Modpack:** click **Add server** and choose **Modrinth modpack** or **FTB modpack**. MSM installs the loader and the pack's server files.
 
-**Option C — Manual config:** create `~/.local/share/msm/instances/<name>/msm.toml`:
+**Option C — Existing server folder:** click **Add server** and choose **Existing server** to use a folder where it is.
+
+**Option D — Auto-discovery:** copy an existing NeoForge, Forge or Fabric server folder into `~/.local/share/msm/instances/`. The manager will detect it on the next scan (within 30 seconds), generate an `msm.toml` from `run.sh` and `server.properties`, and move the server files to `~/.local/share/msm/servers/<name>/`. For a large server, copy it elsewhere on the same disk first and then move it in, so MSM doesn't pick up a half-copied folder.
+
+MSM reads the loader and its version from the server's files. For Fabric Loader 0.12.5 and older it can't tell the version; set `loader_version` in `~/.local/share/msm/instances/<name>/msm.toml` and restart MSM.
+
+**Option E — Manual config:** create `~/.local/share/msm/instances/<name>/msm.toml`:
 
 ```toml
 [instance]
 name              = "my-server"
 display_name      = "My Server"
 minecraft_version = "1.21.1"
-loader            = "neoforge"
+loader            = "neoforge"   # or "forge" / "fabric"
 loader_version    = "21.1.172"
 port              = 25565
 
@@ -184,6 +214,7 @@ path = "/path/to/server"
 enabled    = true
 keep_count = 10
 world_only = false
+# schedule = "0 3 * * *"   # the default: daily at 03:00 local time
 
 [restart]
 auto_restart  = true
@@ -222,7 +253,7 @@ public_url = "http://your.public.address:8081"
 
 ## Docker
 
-The image bundles Java 8, 17, 21 and 25 (Temurin) so modpacks for any Minecraft version can run. Java 21 is the default; MSM picks the right one automatically for Modrinth/FTB imports, and you can choose any of them per instance in **Settings**.
+The image bundles Java 8, 17, 21 and 25 (Temurin) so modpacks for any Minecraft version can run. Java 21 is the default; MSM picks the right one automatically for new servers and modpack imports, and you can choose any of them per instance in **Settings**.
 
 The image is built on your machine from the cloned repository. The first build takes several minutes; later ones reuse most of it.
 
@@ -263,7 +294,7 @@ MSM exposes `GET /api/homepage` for [Homepage](https://gethomepage.dev)'s `custo
 }
 ```
 
-`status` is `starting`, `running`, `stopping` or `offline`; the other active-server fields are `null` when nothing is running. If you set a [dashboard password](#dashboard-password), give Homepage the `api_token`.
+`status` is `starting`, `running`, `stopping` or `offline`; when nothing is running, `players` is `0` and the other active-server fields are `null`. If you set a [dashboard password](#dashboard-password), give Homepage the `api_token`.
 
 **Docker labels:** the included `docker-compose.yml` already carries Homepage labels. If Homepage has [Docker discovery](https://gethomepage.dev/configs/docker/) enabled and shares a Docker network with MSM, the service appears automatically. Adjust `homepage.href` to the URL you open the dashboard at.
 
