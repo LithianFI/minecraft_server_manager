@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- A grass block whose outline is the hexagon of the MSM logo -->
+  <path fill="#5fd38d" d="M16 1l13 7.5L16 16 3 8.5z"/>
+  <path fill="#8a5a3c" d="M3 8.5L16 16v15L3 23.5z"/>
+  <path fill="#643f29" d="M29 8.5L16 16v15l13-7.5z"/>
+  <path fill="#46b374" d="M3 8.5L16 16v5l-4.3-2.5v-2L7.3 14v3L3 14.5z"/>
+  <path fill="#33915a" d="M29 8.5L16 16v5l4.3-2.5v2l4.4-2.5v-3L29 13z"/>
+</svg>

@@ -56,6 +56,7 @@ msm binary (single process)
 │   ├── GET  /                      → index.html (include_str!)
 │   ├── GET  /style.css             → style.css  (include_str!)
 │   ├── GET  /app.js                → app.js     (include_str!)
+│   ├── GET  /pack/favicon.svg      → favicon.svg (include_str!; under /pack/ so it is public)
 │   ├── GET  /events                → SSE stream (push events)
 │   ├── GET  /api/instances         → list all instances + state
 │   ├── GET  /api/instances/:id/logs
@@ -288,6 +289,7 @@ Starting, stopping, restarting and switching show their progress in a dialog dri
 |---|---|
 | `src/ui/index.html` | HTML structure — app shell, pages, dialogs, and the SVG icon sprite |
 | `src/ui/style.css` | CSS token system + all component styles |
+| `src/ui/favicon.svg` | Browser tab icon for all pages |
 | `src/ui/app.js` | All application logic: SSE handling, rendering, API calls |
 
 ---

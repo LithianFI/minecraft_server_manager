@@ -44,6 +44,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const HTML: &str = include_str!("ui/index.html");
 const CSS: &str = include_str!("ui/style.css");
 const JS: &str = include_str!("ui/app.js");
+const FAVICON: &str = include_str!("ui/favicon.svg");
 
 async fn serve_css() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], CSS)
@@ -51,6 +52,10 @@ async fn serve_css() -> impl IntoResponse {
 
 async fn serve_js() -> impl IntoResponse {
     ([(header::CONTENT_TYPE, "application/javascript; charset=utf-8")], JS)
+}
+
+async fn serve_favicon() -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "image/svg+xml")], FAVICON)
 }
 
 #[tokio::main]
@@ -295,6 +300,8 @@ async fn shutdown_signal(state: Arc<AppState>) {
 /// Public player pages: join page, packwiz files and downloads (token-protected).
 fn pack_routes(router: Router<Arc<AppState>>) -> Router<Arc<AppState>> {
     router
+        // Under /pack/ so it also loads on pack_port and without logging in
+        .route("/pack/favicon.svg", get(serve_favicon))
         .route("/pack/{token}", get(distribution::pack_redirect))
         .route("/pack/{token}/", get(distribution::join_page))
         .route("/pack/{token}/{*rest}", get(distribution::pack_file))
