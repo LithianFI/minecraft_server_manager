@@ -226,7 +226,13 @@ A prebuilt image is published to `ghcr.io/lithianfi/minecraft_server_manager` (`
 docker compose up -d
 ```
 
-Then open `http://localhost:8080`. To update: `docker compose pull && docker compose up -d`. To build from source instead, uncomment `build: .` in `docker-compose.yml` and run `docker compose up -d --build`.
+Then open `http://localhost:8080`. To build from source instead, uncomment `build: .` in `docker-compose.yml` and run `docker compose up -d --build`.
+
+To update, run this in the cloned repository:
+
+```bash
+git pull && docker compose pull && docker compose up -d
+```
 
 > **Maintainers:** the image is built by `.github/workflows/docker.yml` on every push to master and on `v*` tags. GitHub creates the package as private on the first push — make it public under the repository's **Packages → Package settings** so `docker compose pull` works without logging in.
 
