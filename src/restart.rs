@@ -78,6 +78,8 @@ async fn count_down_and_restart(state: Arc<AppState>, instance_id: String, sched
     // Rounded up, so a 300 s warning noticed a moment late still announces "5 minutes"
     let remaining_ms = (restart_at - Local::now()).num_milliseconds().max(0) as u64;
     send_countdown(&state, &instance_id, remaining_ms.div_ceil(1000)).await;
+    // Stopping now would spoil a backup that is being made
+    crate::backup::wait_for_backup(&state, &instance_id).await;
 
     let is_still_wanted = running_with_schedule(&state).await.iter().any(|(id, s, _)| *id == instance_id && *s == schedule);
     if !is_still_wanted {

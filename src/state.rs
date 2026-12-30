@@ -48,8 +48,13 @@ pub struct InstanceState {
     pub restart_attempts: u32,
     /// Changes with every start, so a pending auto-restart can tell it has been overtaken
     pub run_id: u64,
-    /// Held while an update, restore or copy works on the server's files; blocks starting it
+    /// Held while an update, restore, copy or backup works on a stopped server's files; blocks
+    /// starting it
     pub file_lock: Arc<Mutex<()>>,
+    /// Held while a backup is made, so two never overlap
+    pub backup_lock: Arc<Mutex<()>>,
+    /// The backup taken before mod or datapack updates, while the server hasn't run since
+    pub content_backup: Option<String>,
     pub low_tps_streak: u32,
     pub high_ram_alerted: bool,
     pub last_deaths: HashMap<String, DeathInfo>,
@@ -76,6 +81,8 @@ impl InstanceState {
             restart_attempts: 0,
             run_id: 0,
             file_lock: Default::default(),
+            backup_lock: Default::default(),
+            content_backup: None,
             low_tps_streak: 0,
             high_ram_alerted: false,
             last_deaths: HashMap::new(),

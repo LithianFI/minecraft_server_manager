@@ -34,16 +34,19 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Scheduled backups while the server is running (daily at 03:00 unless you set another cron schedule), or on demand
 - Configurable retention (keep N most recent backups)
 - World-only or full-server backup
-- Restore from any listed backup — the server is made to match the backup exactly (files added since are removed), and MSM's version/loader/Java settings are put back too
-- Every modpack or loader update first takes a full, labelled backup that's kept outside the normal rotation (newest 3), with a one-click **Roll back** on the Backups page
+- Restore from any listed backup — the server is made to match the backup exactly (files added since are removed), and MSM's version/loader/Java settings and mod list are put back too
+- Restoring first saves the current state as a backup, so a restore can be undone
+- Every modpack, loader, mod or datapack update first takes a full, labelled backup, with a one-click **Roll back** on the Backups page. Mod and datapack updates share one backup until the server runs again
+- Backups from before updates and restores are kept outside the normal rotation (newest 3)
+- If the server stops while it's being backed up, that backup is discarded and reported as failed; scheduled restarts wait for a running backup
 
 ### Mods, datapacks & modpacks
 - Import modpacks from Modrinth or FTB
 - Scans installed mods and checks Modrinth for updates
-- One-click update for individual mods or all at once
+- One-click update for individual mods or all at once, while the server is stopped
 - Moving a server to a newer Minecraft version brings its mods along: MSM first shows which mods have a matching version, which don't yet (they get disabled, not deleted) and which it can't check, then updates everything in one go. Libraries the new versions require are installed with them
 - Add mods from Modrinth (with a warning for client-only mods); disable, re-enable or remove any mod
-- Add datapacks from Modrinth and keep them up to date
+- Add datapacks from Modrinth and keep them up to date (updating needs a stopped server)
 - Update an imported Modrinth modpack to a newer version: full backup first, stale pack files removed, your own mods kept
 - [Share the server's mods with players](#sharing-mods-with-players): a join page with a self-updating Prism Launcher instance and a `.mrpack` download
 

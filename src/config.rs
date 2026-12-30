@@ -506,6 +506,13 @@ impl BackupConfig {
     }
 }
 
+/// Tests must never touch the user's real data.
+#[cfg(test)]
+pub fn data_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("msm-test-data-{}", std::process::id()))
+}
+
+#[cfg(not(test))]
 pub fn data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))

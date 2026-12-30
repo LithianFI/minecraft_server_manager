@@ -1593,7 +1593,7 @@ function backupRowHTML(b, index) {
       <div class="row-title">${esc(b.label || fmtDate(b.created_at))}</div>
       <div class="row-sub">${b.label ? esc(fmtDate(b.created_at)) + ' · ' : ''}${esc(meta)}</div>
     </div>
-    ${b.pinned ? '<span class="tag tag-warn" title="Backups from before an update are kept outside the normal rotation (newest 3)">Kept</span>' : ''}
+    ${b.pinned ? '<span class="tag tag-warn" title="Backups from before an update or restore are kept outside the normal rotation (newest 3)">Kept</span>' : ''}
     <button class="btn-icon" onclick="openBackupMenu(${index}, this)" aria-label="Actions for this backup">${icon('dots')}</button>
   </div>`
 }
@@ -1691,22 +1691,29 @@ async function doCreateBackup() {
 }
 
 async function doRestore(filename) {
-  if (!detailId) return
-  const b = (backups.get(detailId) ?? []).find(x => x.filename === filename)
+  const id = detailId
+  if (!id) return
+  const b = (backups.get(id) ?? []).find(x => x.filename === filename)
   const what = b?.label || (b ? `the backup from ${fmtDate(b.created_at)}` : filename)
   const scope = b?.world_only
-    ? 'The world folders are replaced with the backup\'s — world changes made since then are lost. Mods and configs are left alone.'
-    : 'The server folder is made to match the backup exactly: mods, configs, the loader and the world. Anything added or changed since — including world progress — is discarded. MSM\'s version, loader and Java settings are put back too.'
-  if (!await askConfirm({ title: `Restore ${what}?`, body: scope, action: 'Restore', isDanger: true })) return
-  setBackupMsg('Restoring…', '')
+    ? 'The world folders are replaced with the backup\'s — world changes made since then are undone. Mods and configs are left alone.'
+    : 'The server folder is made to match the backup exactly: mods, configs, the loader and the world. Anything added or changed since — including world progress — is replaced. MSM\'s version, loader and Java settings are put back too.'
+  if (!await askConfirm({ title: `Restore ${what}?`, body: `${scope} The current state is saved as a backup first.`, action: 'Restore', isDanger: true })) return
+  setBackupMsg('Saving the current state, then restoring…', '')
   try {
-    const res = await api('POST', `/api/instances/${detailId}/backups/${encodeURIComponent(filename)}/restore`)
+    const res = await api('POST', `/api/instances/${id}/backups/${encodeURIComponent(filename)}/restore`)
     const settings = res.settings_restored
       ? ' Version, loader and Java settings restored.'
       : res.full ? ' This older backup didn\'t record MSM\'s version settings — check them in Settings.' : ''
-    setBackupMsg(`Restored ${res.full ? 'the whole server' : 'the world'} from ${filename}.${settings}`, 'success')
+    // The restore changed these too
+    for (const data of [modsData, datapacksData]) data.delete(id)
+    loadMods(id)
+    loadDatapacks(id)
+    if (detailId !== id) return
+    const warnings = res.warnings.map(w => ' ' + w).join('')
+    setBackupMsg(`Restored ${res.full ? 'the whole server' : 'the world'} from ${filename}.${settings}${warnings}`, warnings ? '' : 'success')
   } catch (e) {
-    setBackupMsg('Restore failed: ' + e.message, 'error')
+    if (detailId === id) setBackupMsg('Restore failed: ' + e.message, 'error')
   }
 }
 
@@ -1884,39 +1891,48 @@ async function doCheckUpdates() {
   }
 }
 
+function canUpdateContent(id, showMsg) {
+  if (isStopped(instances.get(id))) return true
+  showMsg('Stop the server before updating.', 'error')
+  return false
+}
+
 async function doUpdateMod(projectId, btnEl) {
-  if (!detailId) return
+  const id = detailId
+  if (!id || !canUpdateContent(id, setModsMsg)) return
   btnEl.disabled = true
-  setModsMsg('Updating mod…', '')
+  setModsMsg('Updating mod — backing up the server first if needed…', '')
   try {
-    await api('POST', `/api/instances/${detailId}/mods/${encodeURIComponent(projectId)}/update`)
-    // Re-fetch mods and clear updates so user runs check again for fresh state
-    const mods = await api('GET', `/api/instances/${detailId}/mods`)
-    const data = modsData.get(detailId)
-    const newUpdates = data?.updates?.filter(u => u.project_id !== projectId) ?? null
-    modsData.set(detailId, { mods: mods ?? [], updates: newUpdates })
+    await api('POST', `/api/instances/${id}/mods/${encodeURIComponent(projectId)}/update`)
+    const mods = await api('GET', `/api/instances/${id}/mods`)
+    // The other updates found earlier still apply
+    const updates = modsData.get(id)?.updates?.filter(u => u.project_id !== projectId) ?? null
+    modsData.set(id, { mods: mods ?? [], updates })
+    if (detailId !== id) return
     renderMods()
-    setModsMsg('Mod updated.', 'success')
+    setModsMsg('Mod updated. If it causes trouble, roll back on the Backups page.', 'success')
   } catch (e) {
-    setModsMsg('Update failed: ' + e.message, 'error')
     btnEl.disabled = false
+    if (detailId === id) setModsMsg('Update failed: ' + e.message, 'error')
   }
 }
 
 async function doUpdateAll() {
-  if (!detailId) return
+  const id = detailId
+  if (!id || !canUpdateContent(id, setModsMsg)) return
   const btn = document.getElementById('btn-update-all')
   btn.disabled = true
-  setModsMsg('Updating all mods…', '')
+  setModsMsg('Updating all mods — backing up the server first if needed…', '')
   try {
-    await api('POST', `/api/instances/${detailId}/mods/update-all`)
-    const mods = await api('GET', `/api/instances/${detailId}/mods`)
-    modsData.set(detailId, { mods: mods ?? [], updates: [] })
+    await api('POST', `/api/instances/${id}/mods/update-all`)
+    const mods = await api('GET', `/api/instances/${id}/mods`)
+    modsData.set(id, { mods: mods ?? [], updates: [] })
+    if (detailId !== id) return
     renderMods()
-    setModsMsg('All mods updated.', 'success')
+    setModsMsg('All mods updated. If something breaks, roll back on the Backups page.', 'success')
   } catch (e) {
-    setModsMsg('Update failed: ' + e.message, 'error')
-    btn.disabled = false
+    await loadMods(id)   // some may have been installed
+    if (detailId === id) setModsMsg('Update failed: ' + e.message, 'error')
   }
 }
 
@@ -2021,37 +2037,41 @@ async function doCheckDatapackUpdates() {
 }
 
 async function doUpdateDatapack(projectId, btnEl) {
-  if (!detailId) return
+  const id = detailId
+  if (!id || !canUpdateContent(id, setDatapacksMsg)) return
   btnEl.disabled = true
-  setDatapacksMsg('Updating datapack…', '')
+  setDatapacksMsg('Updating datapack — backing up the server first if needed…', '')
   try {
-    await api('POST', `/api/instances/${detailId}/datapacks/${encodeURIComponent(projectId)}/update`)
-    const datapacks = await api('GET', `/api/instances/${detailId}/datapacks`)
-    const data = datapacksData.get(detailId)
-    const newUpdates = data?.updates?.filter(u => u.project_id !== projectId) ?? null
-    datapacksData.set(detailId, { datapacks: datapacks ?? [], updates: newUpdates })
+    await api('POST', `/api/instances/${id}/datapacks/${encodeURIComponent(projectId)}/update`)
+    const datapacks = await api('GET', `/api/instances/${id}/datapacks`)
+    // The other updates found earlier still apply
+    const updates = datapacksData.get(id)?.updates?.filter(u => u.project_id !== projectId) ?? null
+    datapacksData.set(id, { datapacks: datapacks ?? [], updates })
+    if (detailId !== id) return
     renderDatapacks()
-    setDatapacksMsg('Datapack updated.', 'success')
+    setDatapacksMsg('Datapack updated. If it causes trouble, roll back on the Backups page.', 'success')
   } catch (e) {
-    setDatapacksMsg('Update failed: ' + e.message, 'error')
     btnEl.disabled = false
+    if (detailId === id) setDatapacksMsg('Update failed: ' + e.message, 'error')
   }
 }
 
 async function doUpdateAllDatapacks() {
-  if (!detailId) return
+  const id = detailId
+  if (!id || !canUpdateContent(id, setDatapacksMsg)) return
   const btn = document.getElementById('btn-update-all-dp')
   btn.disabled = true
-  setDatapacksMsg('Updating all datapacks…', '')
+  setDatapacksMsg('Updating all datapacks — backing up the server first if needed…', '')
   try {
-    await api('POST', `/api/instances/${detailId}/datapacks/update-all`)
-    const datapacks = await api('GET', `/api/instances/${detailId}/datapacks`)
-    datapacksData.set(detailId, { datapacks: datapacks ?? [], updates: [] })
+    await api('POST', `/api/instances/${id}/datapacks/update-all`)
+    const datapacks = await api('GET', `/api/instances/${id}/datapacks`)
+    datapacksData.set(id, { datapacks: datapacks ?? [], updates: [] })
+    if (detailId !== id) return
     renderDatapacks()
-    setDatapacksMsg('All datapacks updated.', 'success')
+    setDatapacksMsg('All datapacks updated. If something breaks, roll back on the Backups page.', 'success')
   } catch (e) {
-    setDatapacksMsg('Update failed: ' + e.message, 'error')
-    btn.disabled = false
+    await loadDatapacks(id)   // some may have been installed
+    if (detailId === id) setDatapacksMsg('Update failed: ' + e.message, 'error')
   }
 }
 

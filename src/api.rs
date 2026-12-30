@@ -434,6 +434,7 @@ pub async fn scan_mods(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<ModEntry>>> {
+    instance::ensure_files_free(&state, &id).await.map_err(|e| err(StatusCode::CONFLICT, e))?;
     let (server_path, instance_dir) = {
         let instances = state.instances.read().await;
         let inst = instances
@@ -452,6 +453,7 @@ async fn change_mod(
     id: &str,
     change: impl FnOnce(&std::path::Path, &std::path::Path) -> Result<mod_mgr::ModLock, String>,
 ) -> ApiResult<Json<Vec<ModEntry>>> {
+    instance::ensure_files_free(state, id).await.map_err(|e| err(StatusCode::CONFLICT, e))?;
     let (server_path, instance_dir) = {
         let instances = state.instances.read().await;
         let inst = instances
@@ -527,63 +529,20 @@ pub async fn update_single_mod(
     State(state): State<Arc<AppState>>,
     Path((id, project_id)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
-    let (server_path, instance_dir, mc_version, loader) = {
-        let instances = state.instances.read().await;
-        let inst = instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
-        (
-            inst.config.server.path.clone(),
-            inst.instance_dir.clone(),
-            inst.config.instance.minecraft_version.clone(),
-            inst.config.instance.loader.clone().unwrap_or_else(|| "neoforge".to_string()),
-        )
-    };
-    let mut lock = mod_mgr::read_lock(&instance_dir);
-    let updates = mod_mgr::check_updates(&state.http_client, &lock, &mc_version, &loader)
+    run_to_completion(async move { mod_mgr::update_mods(&state, &id, Some(&project_id)).await })
         .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let update = updates
-        .iter()
-        .find(|u| u.project_id == project_id)
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "No update available for this mod"))?
-        .clone();
-    mod_mgr::apply_update(&state.http_client, &update, &server_path, &mut lock)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    mod_mgr::write_lock(&instance_dir, &lock)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(StatusCode::NO_CONTENT)
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
 }
 
 pub async fn update_all_mods(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let (server_path, instance_dir, mc_version, loader) = {
-        let instances = state.instances.read().await;
-        let inst = instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
-        (
-            inst.config.server.path.clone(),
-            inst.instance_dir.clone(),
-            inst.config.instance.minecraft_version.clone(),
-            inst.config.instance.loader.clone().unwrap_or_else(|| "neoforge".to_string()),
-        )
-    };
-    let mut lock = mod_mgr::read_lock(&instance_dir);
-    let updates = mod_mgr::check_updates(&state.http_client, &lock, &mc_version, &loader)
+    run_to_completion(async move { mod_mgr::update_mods(&state, &id, None).await })
         .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    for update in &updates {
-        mod_mgr::apply_update(&state.http_client, update, &server_path, &mut lock)
-            .await
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{}: {}", update.name, e)))?;
-    }
-    mod_mgr::write_lock(&instance_dir, &lock)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(StatusCode::NO_CONTENT)
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
 }
 
 // ── Mod search + add ──────────────────────────────────────────────────────────
@@ -625,6 +584,7 @@ pub async fn add_mod_to_instance(
     Path(id): Path<String>,
     Json(req): Json<AddModRequest>,
 ) -> ApiResult<Json<Vec<ModEntry>>> {
+    instance::ensure_files_free(&state, &id).await.map_err(|e| err(StatusCode::CONFLICT, e))?;
     let (server_path, instance_dir, mc_version, loader) = {
         let instances = state.instances.read().await;
         let inst = instances
@@ -674,6 +634,7 @@ pub async fn scan_datapacks(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<Json<Vec<DatapackEntry>>> {
+    instance::ensure_files_free(&state, &id).await.map_err(|e| err(StatusCode::CONFLICT, e))?;
     let (server_path, instance_dir) = {
         let instances = state.instances.read().await;
         let inst = instances
@@ -731,6 +692,7 @@ pub async fn add_datapack_to_instance(
     Path(id): Path<String>,
     Json(req): Json<AddModRequest>,
 ) -> ApiResult<Json<DatapackEntry>> {
+    instance::ensure_files_free(&state, &id).await.map_err(|e| err(StatusCode::CONFLICT, e))?;
     let (server_path, instance_dir) = {
         let instances = state.instances.read().await;
         let inst = instances
@@ -758,61 +720,20 @@ pub async fn update_single_datapack(
     State(state): State<Arc<AppState>>,
     Path((id, project_id)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
-    let (server_path, instance_dir, mc_version) = {
-        let instances = state.instances.read().await;
-        let inst = instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
-        (
-            inst.config.server.path.clone(),
-            inst.instance_dir.clone(),
-            inst.config.instance.minecraft_version.clone(),
-        )
-    };
-    let mut lock = datapack_mgr::read_lock(&instance_dir);
-    let updates = datapack_mgr::check_updates(&state.http_client, &lock, &mc_version)
+    run_to_completion(async move { datapack_mgr::update_datapacks(&state, &id, Some(&project_id)).await })
         .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let update = updates
-        .iter()
-        .find(|u| u.project_id == project_id)
-        .ok_or_else(|| err(StatusCode::NOT_FOUND, "No update available for this datapack"))?
-        .clone();
-    datapack_mgr::apply_update(&state.http_client, &update, &server_path, &mut lock)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    datapack_mgr::write_lock(&instance_dir, &lock)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(StatusCode::NO_CONTENT)
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
 }
 
 pub async fn update_all_datapacks(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    let (server_path, instance_dir, mc_version) = {
-        let instances = state.instances.read().await;
-        let inst = instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
-        (
-            inst.config.server.path.clone(),
-            inst.instance_dir.clone(),
-            inst.config.instance.minecraft_version.clone(),
-        )
-    };
-    let mut lock = datapack_mgr::read_lock(&instance_dir);
-    let updates = datapack_mgr::check_updates(&state.http_client, &lock, &mc_version)
+    run_to_completion(async move { datapack_mgr::update_datapacks(&state, &id, None).await })
         .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    for update in &updates {
-        datapack_mgr::apply_update(&state.http_client, update, &server_path, &mut lock)
-            .await
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("{}: {}", update.name, e)))?;
-    }
-    datapack_mgr::write_lock(&instance_dir, &lock)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    Ok(StatusCode::NO_CONTENT)
+        .map(|_| StatusCode::NO_CONTENT)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
 }
 
 // ── Version update ────────────────────────────────────────────────────────────

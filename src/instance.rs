@@ -69,6 +69,7 @@ async fn claim_start(state: &AppState, instance_id: &str, kind: StartKind) -> Re
             return Err(FILES_IN_USE.to_string());
         }
         inst.run_id += 1;
+        inst.content_backup = None;
         inst.status = InstanceStatus::Starting;
         inst.started_at = Some(chrono::Utc::now());
         inst.players.clear();
@@ -85,7 +86,7 @@ async fn claim_start(state: &AppState, instance_id: &str, kind: StartKind) -> Re
     Ok(run)
 }
 
-pub const FILES_IN_USE: &str = "The server is being updated, restored or copied. Try again when that has finished.";
+pub const FILES_IN_USE: &str = "The server is being updated, restored, copied or backed up. Try again when that has finished.";
 
 /// Reserves a stopped server's files for an update, restore or copy. Until the guard is dropped
 /// the server can't be started; a pending auto-restart after a crash is cancelled for good.
@@ -100,6 +101,21 @@ pub async fn lock_files(state: &AppState, instance_id: &str) -> Result<tokio::sy
     let guard = inst.file_lock.clone().try_lock_owned().map_err(|_| FILES_IN_USE.to_string())?;
     inst.run_id += 1;
     Ok(guard)
+}
+
+/// Refuses while an update, restore, copy or backup is working on the server's files.
+pub async fn ensure_files_free(state: &AppState, instance_id: &str) -> Result<(), String> {
+    let instances = state.instances.read().await;
+    let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+    inst.file_lock.try_lock().map(drop).map_err(|_| FILES_IN_USE.to_string())
+}
+
+/// Waits for a backup of the crashed server to finish, so it doesn't cancel the auto-restart.
+async fn wait_for_files(state: &AppState, instance_id: &str) {
+    let lock = state.instances.read().await.get(instance_id).map(|i| i.file_lock.clone());
+    if let Some(lock) = lock {
+        drop(lock.lock().await);
+    }
 }
 
 pub async fn start_instance(state: Arc<AppState>, instance_id: &str) -> Result<(), String> {
@@ -203,6 +219,7 @@ async fn run_with_restart(
         });
         tracing::info!("Auto-restarting '{}' (attempt {}/{})", instance_id, attempt, max_attempts);
         tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        wait_for_files(&state, &instance_id).await;
 
         // Re-prepare state for the next run
         run = match claim_start(&state, &instance_id, StartKind::AutoRestart { after_run: run.id }).await {
@@ -730,13 +747,13 @@ async fn ensure_eula(server_path: &std::path::Path) -> Result<(), String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{InstanceConfig, RestartConfig};
     use std::path::Path;
 
     /// A temporary server whose run.sh is `script`, with auto-restart after one second.
-    fn server(name: &str, script: &str) -> (Arc<AppState>, PathBuf) {
+    pub(crate) fn server(name: &str, script: &str) -> (Arc<AppState>, PathBuf) {
         let dir = std::env::temp_dir().join(format!("msm-instance-test-{}-{}", name, std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -766,7 +783,7 @@ mod tests {
         std::fs::read_to_string(dir.join("starts")).unwrap_or_default().lines().count()
     }
 
-    async fn wait_for(state: &AppState, status: InstanceStatus) {
+    pub(crate) async fn wait_for(state: &AppState, status: InstanceStatus) {
         tokio::time::timeout(Duration::from_secs(10), async {
             while state.instances.read().await["a"].status != status {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -774,7 +791,7 @@ mod tests {
         }).await.expect("status not reached in time");
     }
 
-    const RUNS_UNTIL_STOPPED: &str = "echo 'Done (1s)! For help, type \"help\"'\nwhile read l; do [ \"$l\" = stop ] && exit 0; done\n";
+    pub(crate) const RUNS_UNTIL_STOPPED: &str = "echo 'Done (1s)! For help, type \"help\"'\nwhile read l; do [ \"$l\" = stop ] && exit 0; done\n";
 
     #[tokio::test]
     async fn parallel_starts_launch_one_server() {

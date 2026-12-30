@@ -7,8 +7,11 @@ use std::time::Duration;
 use chrono::{Local, Utc};
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 use crate::config::data_dir;
+use crate::datapack_mgr::{self, DatapackLock};
+use crate::mod_mgr::{self, ModLock};
 use crate::scheduler::parse_cron;
 use crate::state::{AppState, InstanceStatus, WsEvent};
 
@@ -19,7 +22,7 @@ pub struct BackupInfo {
     pub created_at: i64,
     /// e.g. "Before updating SkyBlock Plus to 1.0.9"
     pub label: Option<String>,
-    /// Kept out of the normal keep-N rotation (pre-update backups)
+    /// Kept out of the normal keep-N rotation (pre-update and pre-restore backups)
     pub pinned: bool,
     /// None for backups made before MSM recorded this
     pub world_only: Option<bool>,
@@ -52,19 +55,32 @@ struct Manifest {
     instance_id: String,
     world_only: bool,
     settings: SettingsSnapshot,
+    /// MSM's mod and datapack lists live outside the server folder. None in older backups, and
+    /// when the folder was never scanned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mods: Option<ModLock>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    datapacks: Option<DatapackLock>,
 }
 
 const MANIFEST_PATH: &str = ".msm/backup.json";
-/// How many pinned (pre-update) backups to keep per instance
+/// How many pinned (pre-update and pre-restore) backups to keep per instance
 const KEEP_PINNED: usize = 3;
 
 pub fn backup_dir(instance_id: &str) -> PathBuf {
     data_dir().join("backups").join(instance_id)
 }
 
-fn backup_filename() -> String {
-    let now = Utc::now();
-    format!("{}.tar.zst", now.format("%Y-%m-%d_%H-%M-%S"))
+/// A name for a new backup in `dir`. Names only have whole seconds, so a taken one moves on.
+fn new_backup_filename(dir: &Path) -> String {
+    let mut at = Utc::now();
+    loop {
+        let name = format!("{}.tar.zst", at.format("%Y-%m-%d_%H-%M-%S"));
+        if !dir.join(&name).exists() {
+            return name;
+        }
+        at += chrono::Duration::seconds(1);
+    }
 }
 
 fn parse_backup_timestamp(filename: &str) -> Option<i64> {
@@ -123,98 +139,200 @@ pub async fn trigger_backup(state: Arc<AppState>, instance_id: String) {
     }
 }
 
+/// Backs up a running or stopped server with its configured backup settings.
 pub async fn do_create_backup(state: &AppState, instance_id: &str) -> Result<BackupInfo, String> {
-    create_backup(state, instance_id, None).await
+    let reservation = reserve(state, instance_id).await?;
+    create_backup(state, instance_id, BackupKind::Regular, reservation.run_id).await
 }
 
 /// A full, pinned backup taken before an update, so the update can be rolled back completely:
 /// every server file plus the instance's version/loader/Java settings. Pinned backups are kept
-/// out of the normal rotation (the newest few are kept).
+/// out of the normal rotation (the newest few are kept). The caller holds the file lock.
 pub async fn do_create_update_backup(state: &AppState, instance_id: &str, label: String) -> Result<BackupInfo, String> {
-    create_backup(state, instance_id, Some(label)).await
+    let info = create_pinned_backup(state, instance_id, BackupKind::Pinned { label, world_only: false, protect: None }).await?;
+    // Later mod updates need a backup that includes what this update changes
+    if let Some(inst) = state.instances.write().await.get_mut(instance_id) {
+        inst.content_backup = None;
+    }
+    Ok(info)
 }
 
-async fn create_backup(state: &AppState, instance_id: &str, update_label: Option<String>) -> Result<BackupInfo, String> {
-    let pinned = update_label.is_some();
-    let (server_path, world_only, keep_count, running, settings) = {
-        let instances = state.instances.read().await;
-        let inst = instances
-            .get(instance_id)
-            .ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
-        let backup = &inst.config.backup;
-        let meta = &inst.config.instance;
-        (
-            inst.config.server.path.clone(),
-            // Update backups are always full: a rollback must also undo mod and loader changes
-            !pinned && backup.as_ref().map(|b| b.world_only).unwrap_or(false),
-            backup.as_ref().map(|b| b.keep_count).unwrap_or(10),
-            inst.status == InstanceStatus::Running,
-            SettingsSnapshot {
-                minecraft_version: meta.minecraft_version.clone(),
-                loader: meta.loader.clone(),
-                loader_version: meta.loader_version.clone(),
-                modrinth_version_id: meta.modrinth_version_id.clone(),
-                java_path: inst.config.server.java_path.clone(),
-            },
-        )
+/// The backup to roll back to after mod or datapack updates. One is enough until the server
+/// runs again; one per updated mod would push out the older pinned backups. The caller holds
+/// the file lock.
+pub async fn ensure_content_backup(state: &AppState, instance_id: &str) -> Result<(), String> {
+    let existing = state.instances.read().await.get(instance_id).and_then(|i| i.content_backup.clone());
+    if existing.is_some_and(|filename| backup_path(instance_id, &filename).is_ok()) {
+        return Ok(());
+    }
+    let info = do_create_update_backup(state, instance_id, "Before updating mods and datapacks".to_string())
+        .await
+        .map_err(|e| format!("Backup failed, update cancelled: {}", e))?;
+    if let Some(inst) = state.instances.write().await.get_mut(instance_id) {
+        inst.content_backup = Some(info.filename);
+    }
+    Ok(())
+}
+
+/// Waits until no backup of the server is being made.
+pub async fn wait_for_backup(state: &AppState, instance_id: &str) {
+    if let Some(lock) = backup_lock(state, instance_id).await {
+        drop(lock.lock().await);
+    }
+}
+
+async fn backup_lock(state: &AppState, instance_id: &str) -> Option<Arc<Mutex<()>>> {
+    state.instances.read().await.get(instance_id).map(|i| i.backup_lock.clone())
+}
+
+/// Held while a regular backup is made.
+struct Reservation {
+    _backup: OwnedMutexGuard<()>,
+    /// Keeps a stopped server from being started
+    _files: Option<OwnedMutexGuard<()>>,
+    /// The run being backed up; None for a stopped server
+    run_id: Option<u64>,
+}
+
+async fn reserve(state: &AppState, instance_id: &str) -> Result<Reservation, String> {
+    let instances = state.instances.read().await;
+    let inst = instances
+        .get(instance_id)
+        .ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+    let backup = inst
+        .backup_lock
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| "A backup of this server is already running.".to_string())?;
+    let (files, run_id) = match inst.status {
+        InstanceStatus::Running => (None, Some(inst.run_id)),
+        InstanceStatus::Stopped | InstanceStatus::Crashed => {
+            let files = inst.file_lock.clone().try_lock_owned().map_err(|_| crate::instance::FILES_IN_USE.to_string())?;
+            (Some(files), None)
+        }
+        InstanceStatus::Starting | InstanceStatus::Stopping => {
+            return Err("The server is starting or stopping. Try again in a moment.".to_string());
+        }
     };
-    let manifest = serde_json::to_vec_pretty(&Manifest {
+    Ok(Reservation { _backup: backup, _files: files, run_id })
+}
+
+enum BackupKind {
+    /// Follows the instance's backup settings
+    Regular,
+    Pinned {
+        label: String,
+        world_only: bool,
+        /// A backup the rotation must leave alone, because it is about to be restored
+        protect: Option<String>,
+    },
+}
+
+/// The caller holds the file lock, so the server is stopped. A regular backup from before it
+/// stopped may still be finishing; that one is waited for.
+async fn create_pinned_backup(state: &AppState, instance_id: &str, kind: BackupKind) -> Result<BackupInfo, String> {
+    let lock = backup_lock(state, instance_id)
+        .await
+        .ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+    let _backup = lock.lock().await;
+    create_backup(state, instance_id, kind, None).await
+}
+
+/// What to archive, and how many regular backups to keep.
+async fn plan_backup(state: &AppState, instance_id: &str, kind: &BackupKind) -> Result<(PathBuf, Manifest, usize), String> {
+    let instances = state.instances.read().await;
+    let inst = instances
+        .get(instance_id)
+        .ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+    let backup = inst.config.backup.as_ref();
+    let meta = &inst.config.instance;
+    let world_only = match kind {
+        BackupKind::Regular => backup.is_some_and(|b| b.world_only),
+        BackupKind::Pinned { world_only, .. } => *world_only,
+    };
+    let dir = &inst.instance_dir;
+    let manifest = Manifest {
         instance_id: instance_id.to_string(),
         world_only,
-        settings,
-    })
-    .map_err(|e| e.to_string())?;
+        settings: SettingsSnapshot {
+            minecraft_version: meta.minecraft_version.clone(),
+            loader: meta.loader.clone(),
+            loader_version: meta.loader_version.clone(),
+            modrinth_version_id: meta.modrinth_version_id.clone(),
+            java_path: inst.config.server.java_path.clone(),
+        },
+        mods: mod_mgr::has_lock(dir).then(|| mod_mgr::read_lock(dir)),
+        datapacks: datapack_mgr::has_lock(dir).then(|| datapack_mgr::read_lock(dir)),
+    };
+    Ok((inst.config.server.path.clone(), manifest, backup.map(|b| b.keep_count).unwrap_or(10)))
+}
+
+/// `run_id` is the run being backed up, or None when the server is stopped.
+async fn create_backup(state: &AppState, instance_id: &str, kind: BackupKind, run_id: Option<u64>) -> Result<BackupInfo, String> {
+    let (server_path, manifest, keep_count) = plan_backup(state, instance_id, &kind).await?;
+    let world_only = manifest.world_only;
+    let manifest = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
 
     let dir = backup_dir(instance_id);
     tokio::fs::create_dir_all(&dir)
         .await
         .map_err(|e| format!("Failed to create backup dir: {}", e))?;
-
-    let filename = backup_filename();
+    let filename = new_backup_filename(&dir);
     let output_path = dir.join(&filename);
-    let output_clone = output_path.clone();
-    let server_clone = server_path.clone();
 
     // A running server keeps writing chunks: pause saving and flush everything
     // to disk first so the archive holds a consistent world.
-    if running {
+    if run_id.is_some() {
         pause_saving(state, instance_id).await?;
     }
-
+    let output = output_path.clone();
     let archived = tokio::task::spawn_blocking(move || {
-        write_then_rename(&output_clone, |partial| create_tar_zst(&server_clone, partial, world_only, &manifest))
+        write_then_rename(&output, |partial| create_tar_zst(&server_path, partial, world_only, &manifest))
     })
     .await;
-
-    if running {
+    // Checked before saving resumes: a server that stopped has written its world meanwhile
+    let is_consistent = match run_id {
+        Some(run_id) => is_still_running(state, instance_id, run_id).await,
+        None => true,
+    };
+    if run_id.is_some() {
         send_to_server(state, instance_id, "save-on").await;
     }
 
+    if !is_consistent {
+        let _ = fs::remove_file(&output_path);
+        return Err("The server stopped during the backup, so it was discarded. Try again.".to_string());
+    }
     let size_bytes = archived
         .map_err(|e| format!("Backup task panicked: {}", e))?
         .map_err(|e| format!("Failed to create archive: {}", e))?;
 
-    let meta = BackupMeta { label: update_label, pinned, world_only: Some(world_only) };
-    write_meta(&output_path, &meta)?;
-    apply_retention(instance_id, keep_count);
-
-    let created_at = parse_backup_timestamp(&filename).unwrap_or_else(|| Utc::now().timestamp());
-    let info = BackupInfo {
-        filename: filename.clone(),
-        size_bytes,
-        created_at,
-        label: meta.label,
-        pinned,
-        world_only: Some(world_only),
+    let (label, protect) = match kind {
+        BackupKind::Regular => (None, None),
+        BackupKind::Pinned { label, protect, .. } => (Some(label), protect),
     };
+    let meta = BackupMeta { pinned: label.is_some(), label, world_only: Some(world_only) };
+    write_meta(&output_path, &meta)?;
+    apply_retention(instance_id, keep_count, protect.as_deref());
 
     let _ = state.log_tx.send(WsEvent::BackupDone {
         instance_id: instance_id.to_string(),
-        filename,
+        filename: filename.clone(),
         size_bytes,
     });
+    Ok(BackupInfo {
+        created_at: parse_backup_timestamp(&filename).unwrap_or_else(|| Utc::now().timestamp()),
+        filename,
+        size_bytes,
+        label: meta.label,
+        pinned: meta.pinned,
+        world_only: Some(world_only),
+    })
+}
 
-    Ok(info)
+async fn is_still_running(state: &AppState, instance_id: &str, run_id: u64) -> bool {
+    let instances = state.instances.read().await;
+    instances.get(instance_id).is_some_and(|i| i.status == InstanceStatus::Running && i.run_id == run_id)
 }
 
 async fn send_to_server(state: &AppState, instance_id: &str, command: &str) -> bool {
@@ -240,6 +358,9 @@ async fn pause_saving(state: &AppState, instance_id: &str) -> Result<(), String>
             match rx.recv().await {
                 Ok(WsEvent::LogLine { instance_id: id, line, .. })
                     if id == instance_id && line.contains("Saved the game") => return true,
+                // It is stopping or has crashed
+                Ok(WsEvent::StateChanged { instance_id: id, status })
+                    if id == instance_id && status != InstanceStatus::Running => return false,
                 Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => return false,
             }
@@ -247,7 +368,10 @@ async fn pause_saving(state: &AppState, instance_id: &str) -> Result<(), String>
     })
     .await;
 
-    if confirmed != Ok(true) {
+    if confirmed == Ok(false) {
+        return Err("The server stopped before its world was saved. Try again.".to_string());
+    }
+    if confirmed.is_err() {
         send_to_server(state, instance_id, "save-on").await;
         return Err("Server did not confirm the world save (save-all flush) in time".to_string());
     }
@@ -406,11 +530,13 @@ pub async fn copy_backup(src_instance: &str, filename: &str, dst_instance: &str)
 
 /// Keeps the newest `keep_count` regular backups and the newest [`KEEP_PINNED`] pinned ones;
 /// the two are counted separately so routine backups never push out a pre-update backup.
-fn apply_retention(instance_id: &str, keep_count: usize) {
+/// `protect` is kept whatever its age.
+fn apply_retention(instance_id: &str, keep_count: usize, protect: Option<&str>) {
     let backups = list_backups(instance_id); // newest first
     let (pinned, regular): (Vec<_>, Vec<_>) = backups.iter().partition(|b| b.pinned);
     let dir = backup_dir(instance_id);
-    for backup in regular.iter().skip(keep_count).chain(pinned.iter().skip(KEEP_PINNED)) {
+    let expired = regular.iter().skip(keep_count).chain(pinned.iter().skip(KEEP_PINNED));
+    for backup in expired.filter(|b| protect != Some(b.filename.as_str())) {
         let path = dir.join(&backup.filename);
         if let Err(e) = fs::remove_file(&path) {
             tracing::warn!("Failed to delete old backup {}: {}", backup.filename, e);
@@ -425,11 +551,14 @@ pub struct RestoreOutcome {
     pub full: bool,
     /// The instance's version/loader/Java settings were put back from the backup
     pub settings_restored: bool,
+    /// Why MSM's mod or datapack list may be out of date, if it couldn't be updated
+    pub warnings: Vec<String>,
 }
 
 /// Restores a backup so the server matches it exactly: files added since the backup are
 /// removed (for a world-only backup, only the world folders are replaced), and the instance's
-/// version/loader/Java settings are put back when the backup recorded them.
+/// version/loader/Java settings are put back when the backup recorded them. What gets replaced
+/// is saved as a pinned backup first, so a restore can be undone.
 pub async fn restore_backup(
     state: &AppState,
     instance_id: &str,
@@ -441,7 +570,7 @@ pub async fn restore_backup(
     }
 
     let _files = crate::instance::lock_files(state, instance_id).await?;
-    let server_path = {
+    let (server_path, instance_dir) = {
         let instances = state.instances.read().await;
         let inst = instances
             .get(instance_id)
@@ -449,7 +578,7 @@ pub async fn restore_backup(
         if !matches!(inst.status, InstanceStatus::Stopped | InstanceStatus::Crashed) {
             return Err("Instance must be stopped before restoring a backup".to_string());
         }
-        inst.config.server.path.clone()
+        (inst.config.server.path.clone(), inst.instance_dir.clone())
     };
 
     let backup_path = backup_dir(instance_id).join(filename);
@@ -464,10 +593,28 @@ pub async fn restore_backup(
     .await
     .map_err(|e| format!("Restore task panicked: {}", e))??;
 
-    tokio::task::spawn_blocking(move || clean_restore(&backup_path, &server_path, world_only))
+    save_before_restore(state, instance_id, &server_path, filename, world_only).await?;
+    if let Some(inst) = state.instances.write().await.get_mut(instance_id) {
+        inst.content_backup = None;
+    }
+
+    let server = server_path.clone();
+    tokio::task::spawn_blocking(move || clean_restore(&backup_path, &server, world_only))
         .await
         .map_err(|e| format!("Restore task panicked: {}", e))?
         .map_err(|e| format!("Restore failed: {}", e))?;
+
+    let (mods, datapacks) = match &manifest {
+        Some(m) => (m.mods.clone(), m.datapacks.clone()),
+        None => (None, None),
+    };
+    let mut warnings = Vec::new();
+    if !world_only && let Err(e) = restore_mod_list(state, &server_path, &instance_dir, mods).await {
+        warnings.push(format!("The mod list couldn't be updated ({}). Scan the mods folder later.", e));
+    }
+    if let Err(e) = restore_datapack_list(state, &server_path, &instance_dir, datapacks).await {
+        warnings.push(format!("The datapack list couldn't be updated ({}). Scan the datapacks folder later.", e));
+    }
 
     // Settings only follow a backup of this same instance (not one copied from elsewhere)
     let mut settings_restored = false;
@@ -489,7 +636,57 @@ pub async fn restore_backup(
     }
 
     tracing::info!("Restored backup '{}' to instance '{}'", filename, instance_id);
-    Ok(RestoreOutcome { full: !world_only, settings_restored })
+    Ok(RestoreOutcome { full: !world_only, settings_restored, warnings })
+}
+
+/// Saves what a restore is about to replace. Nothing to save isn't an error: the backup may be
+/// restored precisely because the world or the server folder is gone.
+async fn save_before_restore(
+    state: &AppState,
+    instance_id: &str,
+    server: &Path,
+    filename: &str,
+    world_only: bool,
+) -> Result<(), String> {
+    if !has_files_to_save(server, world_only) {
+        return Ok(());
+    }
+    let made_at = parse_backup_timestamp(filename)
+        .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+        .map(|t| t.with_timezone(&Local).format("%Y-%m-%d %H:%M").to_string());
+    let label = format!("Before restoring the backup from {}", made_at.as_deref().unwrap_or(filename));
+    create_pinned_backup(state, instance_id, BackupKind::Pinned { label, world_only, protect: Some(filename.to_string()) })
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("Couldn't save the current state first, so nothing was restored: {}", e))
+}
+
+fn has_files_to_save(server: &Path, world_only: bool) -> bool {
+    let level = level_name(server);
+    let Ok(entries) = fs::read_dir(server) else { return false };
+    entries
+        .flatten()
+        .any(|e| !world_only || (e.path().is_dir() && is_world_dir(&e.file_name().to_string_lossy(), &level)))
+}
+
+/// Puts back the mod list saved in the backup; older backups don't have one, so the restored
+/// folder is scanned instead.
+async fn restore_mod_list(state: &AppState, server: &Path, instance_dir: &Path, saved: Option<ModLock>) -> Result<(), String> {
+    match saved {
+        Some(lock) => mod_mgr::write_lock(instance_dir, &lock),
+        None if !server.join("mods").exists() => mod_mgr::write_lock(instance_dir, &ModLock::default()),
+        None => mod_mgr::scan_mods(&state.http_client, server, instance_dir).await.map(|_| ()),
+    }
+}
+
+async fn restore_datapack_list(state: &AppState, server: &Path, instance_dir: &Path, saved: Option<DatapackLock>) -> Result<(), String> {
+    match saved {
+        Some(lock) => datapack_mgr::write_lock(instance_dir, &lock),
+        None if !datapack_mgr::find_datapacks_dir(server).exists() => {
+            datapack_mgr::write_lock(instance_dir, &DatapackLock::default())
+        }
+        None => datapack_mgr::scan_datapacks(&state.http_client, server, instance_dir).await.map(|_| ()),
+    }
 }
 
 fn open_archive(path: &Path) -> Result<tar::Archive<zstd::Decoder<'static, std::io::BufReader<File>>>, String> {
@@ -669,8 +866,155 @@ async fn run_backup_scheduler(state: Arc<AppState>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::instance::{lock_files, start_instance, stop_instance, tests::wait_for};
+
+    /// Like Minecraft: confirms saves and exits on `stop`
+    const SAVES_AND_STOPS: &str = "echo 'Done (1s)! For help, type \"help\"'\nwhile read l; do case \"$l\" in stop) exit 0;; save-all*) echo 'Saved the game';; esac; done\n";
+
+    /// All these tests use the same instance id, and so the same backup folder
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::const_new(());
+
+    /// Instance `a` with a mod, a world and no backups. Returns its server and instance folders.
+    pub(crate) async fn instance(name: &str) -> (Arc<AppState>, PathBuf, PathBuf, tokio::sync::MutexGuard<'static, ()>) {
+        let guard = ONE_AT_A_TIME.lock().await;
+        let _ = fs::remove_dir_all(backup_dir("a"));
+        let (state, server) = crate::instance::tests::server(&format!("backup-{name}"), SAVES_AND_STOPS);
+        let meta = temp_dir("meta");
+        state.instances.write().await.get_mut("a").unwrap().instance_dir = meta.clone();
+        write(&server.join("world/level.dat"), "day 1");
+        (state, server, meta, guard)
+    }
+
+    fn mod_list(name: &str) -> ModLock {
+        toml::from_str(&format!(
+            "[[mods]]\nname='{name}'\nmodrinth_project_id='p'\nmodrinth_version_id='v'\nversion_number='1'\nfilename='{name}.jar'\nsha512=''\n"
+        )).unwrap()
+    }
+
+    #[tokio::test]
+    async fn backups_never_overlap_and_block_starting() {
+        let (state, _server, _, _guard) = instance("overlap").await;
+        let reservation = reserve(&state, "a").await.unwrap();
+        assert!(do_create_backup(&state, "a").await.unwrap_err().contains("already running"));
+        assert!(start_instance(state.clone(), "a").await.is_err(), "not while a stopped server is backed up");
+        assert!(lock_files(&state, "a").await.is_err());
+        drop(reservation);
+
+        let files = lock_files(&state, "a").await.unwrap();
+        assert!(do_create_backup(&state, "a").await.is_err(), "not during an update");
+        drop(files);
+        do_create_backup(&state, "a").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn running_backup_is_kept_only_if_the_server_keeps_running() {
+        let (state, server, _, _guard) = instance("running").await;
+        start_instance(state.clone(), "a").await.unwrap();
+        assert!(do_create_backup(&state, "a").await.is_err(), "not while starting");
+        wait_for(&state, InstanceStatus::Running).await;
+        do_create_backup(&state, "a").await.unwrap();
+        assert_eq!(list_backups("a").len(), 1);
+
+        // Large enough that the archive is still being written when the server stops
+        fs::write(server.join("world/big"), vec![7u8; 200 << 20]).unwrap();
+        let mut events = state.log_tx.subscribe();
+        let backup = tokio::spawn({ let state = state.clone(); async move { do_create_backup(&state, "a").await } });
+        while !matches!(events.recv().await, Ok(WsEvent::LogLine { line, .. }) if line == "Saved the game") {}
+        stop_instance(state.clone(), "a").await.unwrap();
+        assert!(backup.await.unwrap().unwrap_err().contains("discarded"));
+        assert_eq!(list_backups("a").len(), 1, "the spoiled archive is gone");
+        fs::remove_dir_all(&server).unwrap();
+    }
+
+    #[tokio::test]
+    async fn content_backup_is_renewed_once_the_server_has_run() {
+        let (state, _server, _, _guard) = instance("content").await;
+        ensure_content_backup(&state, "a").await.unwrap();
+        ensure_content_backup(&state, "a").await.unwrap();
+        assert_eq!(list_backups("a").len(), 1);
+        start_instance(state.clone(), "a").await.unwrap();
+        stop_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Stopped).await;
+        ensure_content_backup(&state, "a").await.unwrap();
+        assert_eq!(list_backups("a").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn auto_restart_waits_for_a_backup() {
+        let (state, server, _, _guard) = instance("autorestart").await;
+        fs::write(server.join("run.sh"), "echo x >> starts\n[ $(wc -l < starts) = 1 ] && exit 1\nsleep 1\n").unwrap();
+        start_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Crashed).await;
+        let reservation = reserve(&state, "a").await.unwrap();
+        let starts = || fs::read_to_string(server.join("starts")).unwrap().lines().count();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(starts(), 1);
+        drop(reservation);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(starts(), 2);
+    }
+
+    #[tokio::test]
+    async fn restore_brings_back_the_mod_list_and_can_be_undone() {
+        let (state, server, meta, _guard) = instance("undo").await;
+        mod_mgr::write_lock(&meta, &mod_list("old")).unwrap();
+        datapack_mgr::write_lock(&meta, &DatapackLock::default()).unwrap();
+        let first = do_create_backup(&state, "a").await.unwrap();
+
+        write(&server.join("world/level.dat"), "day 2");
+        mod_mgr::write_lock(&meta, &mod_list("new")).unwrap();
+        let outcome = restore_backup(&state, "a", &first.filename).await.unwrap();
+        assert!(outcome.warnings.is_empty());
+        assert_eq!(fs::read_to_string(server.join("world/level.dat")).unwrap(), "day 1");
+        assert_eq!(mod_mgr::read_lock(&meta).mods[0].name, "old");
+
+        let undo = list_backups("a").into_iter().find(|b| b.pinned).unwrap();
+        assert!(undo.label.as_deref().unwrap().starts_with("Before restoring"));
+        restore_backup(&state, "a", &undo.filename).await.unwrap();
+        assert_eq!(fs::read_to_string(server.join("world/level.dat")).unwrap(), "day 2");
+        assert_eq!(mod_mgr::read_lock(&meta).mods[0].name, "new");
+    }
+
+    #[tokio::test]
+    async fn oldest_pinned_backup_survives_its_own_restore() {
+        let (state, server, _, _guard) = instance("protect").await;
+        let oldest = do_create_update_backup(&state, "a", "first".into()).await.unwrap();
+        write(&server.join("world/level.dat"), "day 2");
+        for _ in 1..KEEP_PINNED {
+            do_create_update_backup(&state, "a", "later".into()).await.unwrap();
+        }
+        restore_backup(&state, "a", &oldest.filename).await.unwrap();
+        assert_eq!(fs::read_to_string(server.join("world/level.dat")).unwrap(), "day 1");
+    }
+
+    #[tokio::test]
+    async fn restore_stops_if_the_current_state_cannot_be_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let (state, server, _, _guard) = instance("unsaved").await;
+        let backup = do_create_backup(&state, "a").await.unwrap();
+        write(&server.join("world/level.dat"), "day 2");
+        let set_mode = |mode| fs::set_permissions(backup_dir("a"), fs::Permissions::from_mode(mode)).unwrap();
+        set_mode(0o555);
+        let result = restore_backup(&state, "a", &backup.filename).await;
+        set_mode(0o755);
+        assert!(result.unwrap_err().contains("nothing was restored"));
+        assert_eq!(fs::read_to_string(server.join("world/level.dat")).unwrap(), "day 2");
+    }
+
+    #[tokio::test]
+    async fn world_only_restore_works_when_the_world_is_gone() {
+        let (state, server, meta, _guard) = instance("lostworld").await;
+        state.instances.write().await.get_mut("a").unwrap().config.backup =
+            Some(crate::config::BackupConfig { world_only: true, ..Default::default() });
+        let backup = do_create_backup(&state, "a").await.unwrap();
+        mod_mgr::write_lock(&meta, &mod_list("new")).unwrap();
+        fs::remove_dir_all(server.join("world")).unwrap();
+        restore_backup(&state, "a", &backup.filename).await.unwrap();
+        assert_eq!(fs::read_to_string(server.join("world/level.dat")).unwrap(), "day 1");
+        assert_eq!(mod_mgr::read_lock(&meta).mods[0].name, "new", "a world restore leaves the mods alone");
+    }
 
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
@@ -707,6 +1051,8 @@ mod tests {
                 minecraft_version: "26.1".into(), loader: Some("fabric".into()), loader_version: Some("0.18.5".into()),
                 modrinth_version_id: Some("old".into()), java_path: None,
             },
+            mods: None,
+            datapacks: None,
         }).unwrap()
     }
 
