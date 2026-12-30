@@ -16,3 +16,7 @@ target/
 # End of https://www.toptal.com/developers/gitignore/api/rust
 
 
+
+### Local deployment ###
+# Host-specific Compose settings, loaded automatically by docker compose
+docker-compose.override.yml
