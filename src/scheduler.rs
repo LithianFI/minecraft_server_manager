@@ -4,6 +4,13 @@ use std::time::Duration;
 
 use crate::state::{AppState, InstanceStatus};
 
+/// Parses a cron schedule. The cron crate wants a leading seconds field; standard 5-field
+/// schedules run at second 0.
+pub fn parse_cron(schedule: &str) -> Result<cron::Schedule, cron::error::Error> {
+    let has_seconds = schedule.split_whitespace().count() != 5;
+    if has_seconds { schedule.parse() } else { format!("0 {}", schedule).parse() }
+}
+
 pub fn start_command_schedulers(state: Arc<AppState>) {
     tokio::spawn(run_scheduler(state));
 }

@@ -165,13 +165,13 @@ impl MetricsDb {
         } else {
             None
         };
-        if let Some(id) = row_id {
-            if let Ok(conn) = self.0.conn.lock() {
-                let _ = conn.execute(
-                    "UPDATE player_sessions SET left_at = ?1, duration_secs = ?1 - joined_at WHERE id = ?2",
-                    params![ts, id],
-                );
-            }
+        if let Some(id) = row_id
+            && let Ok(conn) = self.0.conn.lock()
+        {
+            let _ = conn.execute(
+                "UPDATE player_sessions SET left_at = ?1, duration_secs = ?1 - joined_at WHERE id = ?2",
+                params![ts, id],
+            );
         }
     }
 

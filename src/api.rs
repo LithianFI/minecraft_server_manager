@@ -17,7 +17,7 @@ use crate::{
     ftb, instance, instance_admin, mod_mgr, modpack, setup, whitelist,
     mod_mgr::{ModEntry, ModSearchHit, ModUpdate},
     whitelist::WhitelistEntry,
-    state::{AppState, InstanceInfo, InstanceState, InstanceStatus, LogLine, WsEvent},
+    state::{AppState, InstanceInfo, InstanceStatus, LogLine, WsEvent},
 };
 
 #[derive(Serialize)]
@@ -187,7 +187,7 @@ pub async fn add_instance(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AddInstanceRequest>,
 ) -> ApiResult<Json<InstanceInfo>> {
-    let id = slugify(&req.id);
+    let id = instance_admin::slugify(&req.id);
 
     if id.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid instance ID"));
@@ -211,14 +211,8 @@ pub async fn add_instance(
         ));
     }
 
-    let instance_dir = data_dir().join("instances").join(&id);
-    tokio::fs::create_dir_all(&instance_dir)
-        .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create directory: {}", e)))?;
-
-    let mut config = InstanceConfig {
-        restart: None,
-        instance: InstanceMeta {
+    let mut config = InstanceConfig::new(
+        InstanceMeta {
             name: id.clone(),
             display_name: Some(req.display_name.clone()),
             minecraft_version: req.minecraft_version.clone(),
@@ -228,61 +222,20 @@ pub async fn add_instance(
             modrinth_project_id: None,
             modrinth_version_id: None,
         },
-        server: ServerConfig {
+        ServerConfig {
             path: server_path.clone(),
             java_opts: None,
             java_path: req.java_path.filter(|s| !s.trim().is_empty()),
         },
-        backup: Some(BackupConfig {
-            enabled: false,
-            schedule: None,
-            keep_count: 10,
-            world_only: false,
-        }),
-        alerts: None,
-        schedules: vec![],
-        distribution: None,
-    };
+    );
     crate::config::fill_loader_from_run_sh(&mut config.instance, &server_path);
     // "1.26.1" and the like don't exist; Minecraft went from 1.21 to year-based 26.1
     crate::config::repair_minecraft_version(&mut config.instance);
 
-    let toml_str = toml::to_string_pretty(&config)
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    tokio::fs::write(instance_dir.join("msm.toml"), toml_str)
+    instance_admin::register(&state, id, config)
         .await
-        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-    let inst_state = InstanceState {
-        id: id.clone(),
-        instance_dir,
-        config,
-        status: InstanceStatus::Stopped,
-        players: std::collections::HashSet::new(),
-        started_at: None,
-        log_buffer: std::collections::VecDeque::new(),
-        ram_mb: None,
-        tps: None,
-        restart_attempts: 0,
-        run_id: 0,
-        file_lock: Default::default(),
-        cpu_pct: None,
-        low_tps_streak: 0,
-        high_ram_alerted: false,
-        last_deaths: std::collections::HashMap::new(),
-        last_crash: None,
-        test_starting: false,
-    };
-
-    let info = InstanceInfo::from(&inst_state);
-
-    {
-        let mut instances = state.instances.write().await;
-        instances.insert(id, inst_state);
-    }
-
-    Ok(Json(info))
+        .map(Json)
+        .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))
 }
 
 #[derive(Deserialize)]
@@ -296,7 +249,7 @@ pub async fn duplicate_instance(
     Path(id): Path<String>,
     Json(req): Json<DuplicateRequest>,
 ) -> ApiResult<Json<InstanceInfo>> {
-    let new_id = slugify(&req.id);
+    let new_id = instance_admin::slugify(&req.id);
     if new_id.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid instance ID"));
     }
@@ -1118,7 +1071,7 @@ pub async fn install_server(
     if req.minecraft_version.trim().is_empty() || req.loader_version.trim().is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "minecraft_version and loader_version are required"));
     }
-    let id = slugify(&req.instance_name);
+    let id = instance_admin::slugify(&req.instance_name);
     if id.is_empty() {
         return Err(err(StatusCode::BAD_REQUEST, "Invalid instance name"));
     }
@@ -1215,19 +1168,12 @@ pub async fn set_java_config(
         return Err(err(StatusCode::BAD_REQUEST, format!("Max RAM must be at least {} MB", MIN_MAX_RAM_MB)));
     }
 
-    let server_path = {
-        let mut instances = state.instances.write().await;
-        let inst = instances
-            .get_mut(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
-        inst.config.server.java_path = req.java_path.filter(|s| !s.trim().is_empty());
-        inst.config.server.set_max_ram_mb(req.max_ram_mb);
-        let toml_str = toml::to_string_pretty(&inst.config)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        std::fs::write(inst.instance_dir.join("msm.toml"), toml_str)
-            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Saving msm.toml failed: {}", e)))?;
-        inst.config.server.path.clone()
-    };
+    update_config(&state, &id, |config| {
+        config.server.java_path = req.java_path.filter(|s| !s.trim().is_empty());
+        config.server.set_max_ram_mb(req.max_ram_mb);
+    })
+    .await?;
+    let server_path = server_path_of(&state, &id).await?;
 
     let warning = match req.max_ram_mb {
         Some(_) => jvm_args_override_warning(&server_path).await,
@@ -1671,17 +1617,6 @@ fn dir_size_bytes(path: &std::path::Path) -> u64 {
     total
 }
 
-fn slugify(s: &str) -> String {
-    s.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
-}
-
 // ── Metrics history ───────────────────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -2007,12 +1942,7 @@ pub async fn get_backup_config(
     let inst = instances
         .get(&id)
         .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
-    let mut cfg = inst.config.backup.clone().unwrap_or(BackupConfig {
-        enabled: false,
-        schedule: None,
-        keep_count: 10,
-        world_only: false,
-    });
+    let mut cfg = inst.config.backup.clone().unwrap_or_default();
     // Show the schedule that will actually run, so an unset one isn't mistaken for a hint
     cfg.schedule = Some(cfg.effective_schedule().to_string());
     Ok(Json(cfg))

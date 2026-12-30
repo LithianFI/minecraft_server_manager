@@ -82,10 +82,10 @@ pub async fn sync_all(state: &AppState, players: &[BannedPlayer], ips: &[BannedI
     for inst in instances.values() {
         sync_to_server(&inst.config.server.path, players, ips);
 
-        if matches!(inst.status, InstanceStatus::Running) {
-            if let Some(handle) = processes.get(&inst.id) {
-                let _ = handle.stdin_tx.send("banlist reload".to_string());
-            }
+        if matches!(inst.status, InstanceStatus::Running)
+            && let Some(handle) = processes.get(&inst.id)
+        {
+            let _ = handle.stdin_tx.send("banlist reload".to_string());
         }
     }
 }

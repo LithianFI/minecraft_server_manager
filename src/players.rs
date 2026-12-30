@@ -233,7 +233,7 @@ pub fn list(server_path: &Path) -> Result<Vec<PlayerSummary>, String> {
             Some(summary(&uuid, names.get(&uuid).cloned(), &e.path(), &root))
         })
         .collect();
-    players.sort_by(|a, b| b.last_saved.cmp(&a.last_saved));
+    players.sort_by_key(|player| std::cmp::Reverse(player.last_saved));
     Ok(players)
 }
 

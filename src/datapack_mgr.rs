@@ -108,12 +108,12 @@ pub(crate) fn read_level_name(server_path: &Path) -> Option<String> {
         if line.starts_with('#') || line.is_empty() {
             continue;
         }
-        if let Some((k, v)) = line.split_once('=') {
-            if k.trim() == "level-name" {
-                let v = v.trim().to_string();
-                if !v.is_empty() {
-                    return Some(v);
-                }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim() == "level-name"
+        {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
             }
         }
     }

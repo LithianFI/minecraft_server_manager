@@ -344,10 +344,10 @@ async fn resolve_dependencies(
     let mut queue: Vec<(String, Option<String>, String)> = Vec::new();
     let enqueue = |queue: &mut Vec<_>, known: &mut HashSet<String>, v: &MrVersion, name: &str| {
         for dep in v.dependencies.iter().filter(|d| d.dependency_type == "required") {
-            if let Some(pid) = &dep.project_id {
-                if known.insert(pid.clone()) {
-                    queue.push((pid.clone(), dep.version_id.clone(), name.to_string()));
-                }
+            if let Some(pid) = &dep.project_id
+                && known.insert(pid.clone())
+            {
+                queue.push((pid.clone(), dep.version_id.clone(), name.to_string()));
             }
         }
     };
@@ -584,10 +584,10 @@ pub async fn add_mod(
 
     while let Some((vid, known_pid)) = queue.pop() {
         // Early skip if we already know the project ID
-        if let Some(ref pid) = known_pid {
-            if visited.contains(pid) || lock.mods.iter().any(|m| &m.modrinth_project_id == pid) {
-                continue;
-            }
+        if let Some(ref pid) = known_pid
+            && (visited.contains(pid) || lock.mods.iter().any(|m| &m.modrinth_project_id == pid))
+        {
+            continue;
         }
 
         // Fetch version info

@@ -40,10 +40,10 @@ pub async fn sync_all(state: &AppState, entries: &[WhitelistEntry]) {
     for inst in instances.values() {
         sync_to_server(&inst.config.server.path, entries);
 
-        if matches!(inst.status, InstanceStatus::Running) {
-            if let Some(handle) = processes.get(&inst.id) {
-                let _ = handle.stdin_tx.send("whitelist reload".to_string());
-            }
+        if matches!(inst.status, InstanceStatus::Running)
+            && let Some(handle) = processes.get(&inst.id)
+        {
+            let _ = handle.stdin_tx.send("whitelist reload".to_string());
         }
     }
 }

@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +9,7 @@ use cron::Schedule;
 use serde::{Deserialize, Serialize};
 
 use crate::config::data_dir;
+use crate::scheduler::parse_cron;
 use crate::state::{AppState, InstanceStatus, WsEvent};
 
 #[derive(Debug, Clone, Serialize)]
@@ -104,7 +104,7 @@ pub fn list_backups(instance_id: &str) -> Vec<BackupInfo> {
         }
     }
 
-    infos.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    infos.sort_by_key(|info| std::cmp::Reverse(info.created_at));
     infos
 }
 
@@ -480,9 +480,7 @@ pub async fn restore_backup(
             meta.loader_version = m.settings.loader_version;
             meta.modrinth_version_id = m.settings.modrinth_version_id;
             inst.config.server.java_path = m.settings.java_path;
-            let toml_str = toml::to_string_pretty(&inst.config).map_err(|e| e.to_string())?;
-            fs::write(inst.instance_dir.join("msm.toml"), toml_str)
-                .map_err(|e| format!("Files restored, but saving msm.toml failed: {}", e))?;
+            inst.config.save(&inst.instance_dir).map_err(|e| format!("Files restored, but: {}", e))?;
             let _ = state.log_tx.send(WsEvent::InstanceUpdated {
                 instance: crate::state::InstanceInfo::from(&*inst),
             });
@@ -606,17 +604,6 @@ fn clean_restore(backup: &Path, server: &Path, world_only: bool) -> Result<(), S
     Ok(())
 }
 
-fn normalize_cron(schedule: &str) -> String {
-    // The cron crate uses 6-field format (sec min hour dom month dow).
-    // Standard cron is 5-field (min hour dom month dow), so prepend "0 " for seconds.
-    let fields: Vec<&str> = schedule.split_whitespace().collect();
-    if fields.len() == 5 {
-        format!("0 {}", schedule)
-    } else {
-        schedule.to_string()
-    }
-}
-
 pub fn start_schedulers(state: Arc<AppState>) {
     // Before the scheduler starts, so no backup can be in progress
     remove_partial_archives(&data_dir().join("backups"));
@@ -652,7 +639,7 @@ async fn run_backup_scheduler(state: Arc<AppState>) {
 
         for (instance_id, schedule_str, is_running) in configured {
             let schedule = parsed.entry(schedule_str.clone()).or_insert_with(|| {
-                Schedule::from_str(&normalize_cron(&schedule_str))
+                parse_cron(&schedule_str)
                     .inspect_err(|e| {
                         tracing::warn!("Invalid backup schedule for '{}': '{}' — {}", instance_id, schedule_str, e)
                     })

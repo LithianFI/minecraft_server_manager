@@ -107,12 +107,12 @@ async fn modrinth_info(
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let missing: Vec<&String> = hashes.iter().filter(|h| !cache.contains_key(*h)).collect();
-    if !missing.is_empty() {
-        if let Ok(found) = lookup_modrinth(client, &missing).await {
-            cache.extend(found);
-            if let Ok(json) = serde_json::to_string(&cache) {
-                let _ = std::fs::write(cache_path(instance_dir), json);
-            }
+    if !missing.is_empty()
+        && let Ok(found) = lookup_modrinth(client, &missing).await
+    {
+        cache.extend(found);
+        if let Ok(json) = serde_json::to_string(&cache) {
+            let _ = std::fs::write(cache_path(instance_dir), json);
         }
     }
     hashes.iter().filter_map(|h| cache.get(h).map(|i| (h.clone(), i.clone()))).collect()
@@ -908,8 +908,7 @@ pub async fn update_config(
     if dist.token.is_empty() {
         dist.token = random_token();
     }
-    let toml_str = toml::to_string_pretty(&inst.config).map_err(|e| e.to_string())?;
-    std::fs::write(inst.instance_dir.join("msm.toml"), toml_str).map_err(|e| format!("Failed to save msm.toml: {}", e))
+    inst.config.save(&inst.instance_dir)
 }
 
 pub fn new_token() -> String {

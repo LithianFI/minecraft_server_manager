@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 
-use crate::state::{AppState, InstanceStatus, WsEvent};
+use crate::state::{AppState, WsEvent};
 
 /// FTB moved off api.modpacks.ch; newer packs (e.g. FTB Evolution 2) only exist here.
 pub const FTB_API_BASE: &str = "https://api.feed-the-beast.com/v1/modpacks/public";
@@ -97,7 +97,7 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
     ));
 
     // Instance ID + collision check
-    let instance_id = slugify(&req.instance_name);
+    let instance_id = crate::instance_admin::slugify(&req.instance_name);
     if instance_id.is_empty() {
         return Err("Instance name produces an empty ID".to_string());
     }
@@ -188,13 +188,8 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
     // Register instance
     log("Registering instance…");
 
-    let instance_dir = crate::config::data_dir().join("instances").join(&instance_id);
-    tokio::fs::create_dir_all(&instance_dir).await
-        .map_err(|e| format!("Failed to create instance directory: {}", e))?;
-
-    let config = crate::config::InstanceConfig {
-        restart: None,
-        instance: crate::config::InstanceMeta {
+    let config = crate::config::InstanceConfig::new(
+        crate::config::InstanceMeta {
             name: instance_id.clone(),
             display_name: Some(req.instance_name),
             minecraft_version: mc_version,
@@ -204,50 +199,14 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
             modrinth_project_id: None,
             modrinth_version_id: None,
         },
-        server: crate::config::ServerConfig {
+        crate::config::ServerConfig {
             path: server_path,
             java_opts: None,
             java_path,
         },
-        backup: Some(crate::config::BackupConfig {
-            enabled: false,
-            schedule: None,
-            keep_count: 10,
-            world_only: false,
-        }),
-        alerts: None,
-        schedules: vec![],
-        distribution: None,
-    };
+    );
 
-    let toml_str = toml::to_string_pretty(&config)
-        .map_err(|e| format!("Failed to serialize config: {}", e))?;
-    tokio::fs::write(instance_dir.join("msm.toml"), toml_str).await
-        .map_err(|e| format!("Failed to write msm.toml: {}", e))?;
-
-    let inst_state = crate::state::InstanceState {
-        id: instance_id.clone(),
-        instance_dir,
-        config,
-        status: InstanceStatus::Stopped,
-        players: std::collections::HashSet::new(),
-        started_at: None,
-        log_buffer: std::collections::VecDeque::new(),
-        ram_mb: None,
-        tps: None,
-        restart_attempts: 0,
-        run_id: 0,
-        file_lock: Default::default(),
-        cpu_pct: None,
-        low_tps_streak: 0,
-        high_ram_alerted: false,
-        last_deaths: std::collections::HashMap::new(),
-        last_crash: None,
-        test_starting: false,
-    };
-
-    let info = crate::state::InstanceInfo::from(&inst_state);
-    state.instances.write().await.insert(instance_id, inst_state);
+    let info = crate::instance_admin::register(state, instance_id, config).await?;
     let _ = state.log_tx.send(WsEvent::InstanceAdded { instance: info });
 
     Ok(())
@@ -258,16 +217,6 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
 fn file_destination(server_path: &Path, dir: &str, name: &str) -> Result<PathBuf, String> {
     let relative: Vec<&str> = dir.split('/').filter(|part| !matches!(*part, "" | ".")).chain([name]).collect();
     crate::modpack::safe_pack_path(server_path, &relative.join("/"))
-}
-
-fn slugify(s: &str) -> String {
-    s.chars()
-        .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 #[cfg(test)]

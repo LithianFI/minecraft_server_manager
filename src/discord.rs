@@ -703,10 +703,10 @@ async fn notify_task(
             Ok(event) => {
                 let cfg = notify.read().await.clone();
                 // An update's test start isn't news to players
-                if let WsEvent::StateChanged { instance_id, .. } | WsEvent::CrashDetected { instance_id, .. } = &event {
-                    if state.instances.read().await.get(instance_id).is_some_and(|i| i.test_starting) {
-                        continue;
-                    }
+                if let WsEvent::StateChanged { instance_id, .. } | WsEvent::CrashDetected { instance_id, .. } = &event
+                    && state.instances.read().await.get(instance_id).is_some_and(|i| i.test_starting)
+                {
+                    continue;
                 }
                 let msg: Option<String> = match &event {
                     WsEvent::StateChanged { instance_id, status } => match status {
@@ -781,10 +781,10 @@ async fn notify_task(
                     }
                     _ => None,
                 };
-                if let Some(text) = msg {
-                    if let Err(e) = channel.say(&http, text).await {
-                        tracing::warn!("Discord notification failed: {}", e);
-                    }
+                if let Some(text) = msg
+                    && let Err(e) = channel.say(&http, text).await
+                {
+                    tracing::warn!("Discord notification failed: {}", e);
                 }
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {

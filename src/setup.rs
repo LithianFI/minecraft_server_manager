@@ -63,6 +63,22 @@ pub(crate) async fn download_and_run_installer(
     }
 }
 
+/// Sends an installer's output to the dashboard line by line, from a background thread.
+/// Invalid UTF-8 is replaced: if reading stopped, the installer could fail on a closed pipe.
+pub(crate) fn forward_output(
+    output: Option<impl std::io::Read + Send + 'static>,
+    log_tx: &broadcast::Sender<WsEvent>,
+    make_log: &Arc<dyn Fn(String) -> WsEvent + Send + Sync + 'static>,
+) {
+    let Some(output) = output else { return };
+    let (log_tx, make_log) = (log_tx.clone(), make_log.clone());
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(output).split(b'\n').map_while(Result::ok) {
+            let _ = log_tx.send(make_log(String::from_utf8_lossy(&line).trim_end().to_string()));
+        }
+    });
+}
+
 pub(crate) fn run_installer_blocking(
     installer: &Path,
     work_dir: &Path,
@@ -79,25 +95,8 @@ pub(crate) fn run_installer_blocking(
         .spawn()
         .map_err(|e| format!("Failed to launch java: {}. Is Java installed?", e))?;
 
-    let tx_out  = log_tx.clone();
-    let tx_err  = log_tx.clone();
-    let log_out = make_log.clone();
-    let log_err = make_log.clone();
-
-    if let Some(stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stdout).lines().flatten() {
-                let _ = tx_out.send(log_out(line));
-            }
-        });
-    }
-    if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stderr).lines().flatten() {
-                let _ = tx_err.send(log_err(line));
-            }
-        });
-    }
+    forward_output(child.stdout.take(), log_tx, &make_log);
+    forward_output(child.stderr.take(), log_tx, &make_log);
 
     let status = child.wait().map_err(|e| format!("Installer wait failed: {}", e))?;
     if status.success() {
@@ -183,7 +182,7 @@ async fn forge_versions(client: &reqwest::Client) -> Result<Vec<McVersionEntry>,
             McVersionEntry { minecraft: mc, loaders }
         })
         .collect();
-    out.sort_by(|a, b| version_key(&b.minecraft).cmp(&version_key(&a.minecraft)));
+    out.sort_by_key(|entry| std::cmp::Reverse(version_key(&entry.minecraft)));
     Ok(out)
 }
 
@@ -615,8 +614,7 @@ async fn save_loader_version(state: &AppState, instance_id: &str, instance_dir: 
     let mut instances = state.instances.write().await;
     let Some(inst) = instances.get_mut(instance_id) else { return Ok(()) };
     inst.config.instance.loader_version = Some(version.to_string());
-    let toml_str = toml::to_string_pretty(&inst.config).map_err(|e| format!("Failed to serialize config: {}", e))?;
-    std::fs::write(instance_dir.join("msm.toml"), toml_str).map_err(|e| format!("Failed to write msm.toml: {}", e))
+    inst.config.save(instance_dir)
 }
 
 pub(crate) fn neoforge_to_mc(nf: &str) -> String {
@@ -672,5 +670,18 @@ mod tests {
         assert!(step_back_candidates(&v, "26.3", "26.3.0.0-beta", None).is_empty());
         assert!(step_back_candidates(&v, "26.3", "26.3.0.99-beta", None).is_empty());
         assert!(step_back_candidates(&v, "26.4", "26.3.0.48-beta", None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn installer_output_survives_invalid_utf8() {
+        let (log_tx, mut log_rx) = broadcast::channel(8);
+        let make_log: Arc<dyn Fn(String) -> WsEvent + Send + Sync> =
+            Arc::new(|line| WsEvent::CrashCleared { instance_id: line });
+        forward_output(Some(&b"one\r\nb\xe4d\nlast"[..]), &log_tx, &make_log);
+
+        for expected in ["one", "b\u{fffd}d", "last"] {
+            let event = tokio::time::timeout(std::time::Duration::from_secs(5), log_rx.recv()).await.unwrap().unwrap();
+            assert!(matches!(event, WsEvent::CrashCleared { instance_id } if instance_id == expected));
+        }
     }
 }

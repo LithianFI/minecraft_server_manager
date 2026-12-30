@@ -149,7 +149,7 @@ async fn do_import(state: &Arc<AppState>, req: ImportRequest) -> Result<(), Stri
     log(&info_msg);
 
     // ── 4. Check for ID collision ──────────────────────────────────────────────
-    let instance_id = slugify(&req.instance_name);
+    let instance_id = crate::instance_admin::slugify(&req.instance_name);
     if instance_id.is_empty() {
         return Err("Instance name produces an empty ID".to_string());
     }
@@ -220,13 +220,8 @@ async fn do_import(state: &Arc<AppState>, req: ImportRequest) -> Result<(), Stri
     // ── 10. Register instance ──────────────────────────────────────────────────
     log("Registering instance…");
 
-    let instance_dir = crate::config::data_dir().join("instances").join(&instance_id);
-    tokio::fs::create_dir_all(&instance_dir).await
-        .map_err(|e| format!("Failed to create instance directory: {}", e))?;
-
-    let config = crate::config::InstanceConfig {
-        restart: None,
-        instance: crate::config::InstanceMeta {
+    let config = crate::config::InstanceConfig::new(
+        crate::config::InstanceMeta {
             name: instance_id.clone(),
             display_name: Some(req.instance_name),
             minecraft_version: mc_version,
@@ -236,50 +231,14 @@ async fn do_import(state: &Arc<AppState>, req: ImportRequest) -> Result<(), Stri
             modrinth_project_id: Some(modrinth_project_id),
             modrinth_version_id: Some(req.version_id.clone()),
         },
-        server: crate::config::ServerConfig {
+        crate::config::ServerConfig {
             path: server_path,
             java_opts: None,
             java_path,
         },
-        backup: Some(crate::config::BackupConfig {
-            enabled: false,
-            schedule: None,
-            keep_count: 10,
-            world_only: false,
-        }),
-        alerts: None,
-        schedules: vec![],
-        distribution: None,
-    };
+    );
 
-    let toml_str = toml::to_string_pretty(&config)
-        .map_err(|e| format!("Failed to serialize config: {}", e))?;
-    tokio::fs::write(instance_dir.join("msm.toml"), toml_str).await
-        .map_err(|e| format!("Failed to write msm.toml: {}", e))?;
-
-    let inst_state = crate::state::InstanceState {
-        id: instance_id.clone(),
-        instance_dir,
-        config,
-        status: InstanceStatus::Stopped,
-        players: std::collections::HashSet::new(),
-        started_at: None,
-        log_buffer: std::collections::VecDeque::new(),
-        ram_mb: None,
-        tps: None,
-        restart_attempts: 0,
-        run_id: 0,
-        file_lock: Default::default(),
-        cpu_pct: None,
-        low_tps_streak: 0,
-        high_ram_alerted: false,
-        last_deaths: std::collections::HashMap::new(),
-        last_crash: None,
-        test_starting: false,
-    };
-
-    let info = crate::state::InstanceInfo::from(&inst_state);
-    state.instances.write().await.insert(instance_id, inst_state);
+    let info = crate::instance_admin::register(state, instance_id, config).await?;
     let _ = state.log_tx.send(WsEvent::InstanceAdded { instance: info });
 
     Ok(())
@@ -500,8 +459,7 @@ async fn do_update_modpack(
             if let Some(java_path) = new_java {
                 inst.config.server.java_path = java_path;
             }
-            let toml_str = toml::to_string_pretty(&inst.config).map_err(|e| format!("Failed to serialize config: {}", e))?;
-            std::fs::write(instance_dir.join("msm.toml"), toml_str).map_err(|e| format!("Failed to write msm.toml: {}", e))?;
+            inst.config.save(&instance_dir)?;
         }
     }
 
@@ -648,8 +606,6 @@ fn run_fabric_blocking(
     log_tx: &tokio::sync::broadcast::Sender<WsEvent>,
     make_log: Arc<dyn Fn(String) -> WsEvent + Send + Sync + 'static>,
 ) -> Result<(), String> {
-    use std::io::BufRead;
-
     let mut child = std::process::Command::new("java")
         .args([
             "-jar", installer.to_str().unwrap_or("installer.jar"),
@@ -664,25 +620,8 @@ fn run_fabric_blocking(
         .spawn()
         .map_err(|e| format!("Failed to launch java: {}. Is Java installed?", e))?;
 
-    let tx_out = log_tx.clone();
-    let tx_err = log_tx.clone();
-    let log_out = make_log.clone();
-    let log_err = make_log.clone();
-
-    if let Some(stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stdout).lines().flatten() {
-                let _ = tx_out.send(log_out(line));
-            }
-        });
-    }
-    if let Some(stderr) = child.stderr.take() {
-        std::thread::spawn(move || {
-            for line in std::io::BufReader::new(stderr).lines().flatten() {
-                let _ = tx_err.send(log_err(line));
-            }
-        });
-    }
+    crate::setup::forward_output(child.stdout.take(), log_tx, &make_log);
+    crate::setup::forward_output(child.stderr.take(), log_tx, &make_log);
 
     let status = child.wait().map_err(|e| format!("Fabric installer wait failed: {}", e))?;
     if status.success() {
@@ -789,8 +728,10 @@ fn override_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
         let entry = archive.by_index(i).map_err(|e| format!("ZIP read error: {}", e))?;
         if entry.is_dir() { continue; }
         let name = entry.name().map_err(|e| format!("ZIP read error: {}", e))?;
-        if let Some(rel) = name.strip_prefix("overrides/").or_else(|| name.strip_prefix("server-overrides/")) {
-            if !rel.is_empty() { paths.push(rel.to_string()); }
+        if let Some(rel) = name.strip_prefix("overrides/").or_else(|| name.strip_prefix("server-overrides/"))
+            && !rel.is_empty()
+        {
+            paths.push(rel.to_string());
         }
     }
     Ok(paths)
@@ -865,17 +806,6 @@ pub(crate) fn detect_loader(deps: &HashMap<String, String>) -> (Option<String>, 
         }
     }
     (None, None)
-}
-
-fn slugify(s: &str) -> String {
-    s.to_lowercase()
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' { c } else { '-' })
-        .collect::<String>()
-        .split('-')
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join("-")
 }
 
 #[cfg(test)]

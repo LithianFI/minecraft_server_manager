@@ -327,6 +327,19 @@ pub struct ServerConfig {
 }
 
 impl InstanceConfig {
+    /// A new instance's config: scheduled backups off, everything else at its default.
+    pub fn new(instance: InstanceMeta, server: ServerConfig) -> Self {
+        InstanceConfig {
+            instance,
+            server,
+            backup: Some(BackupConfig::default()),
+            restart: None,
+            alerts: None,
+            schedules: vec![],
+            distribution: None,
+        }
+    }
+
     /// Writes the config to `<instance_dir>/msm.toml`.
     pub fn save(&self, instance_dir: &std::path::Path) -> Result<(), String> {
         let content = toml::to_string_pretty(self).map_err(|e| format!("Failed to serialize config: {}", e))?;
@@ -367,7 +380,7 @@ fn parse_max_ram_mb(java_opts: &str) -> Option<u64> {
         .split_whitespace()
         .filter_map(|f| f.strip_prefix(XMX_FLAG))
         .filter_map(parse_jvm_size_mb)
-        .last()
+        .next_back()
 }
 
 /// JVM size syntax: a number with an optional k/m/g/t suffix; no suffix means bytes.
@@ -388,7 +401,7 @@ fn parse_jvm_size_mb(size: &str) -> Option<u64> {
 }
 
 fn format_xmx(mb: u64) -> String {
-    if mb % 1024 == 0 {
+    if mb.is_multiple_of(1024) {
         format!("{}{}G", XMX_FLAG, mb / 1024)
     } else {
         format!("{}{}M", XMX_FLAG, mb)
@@ -411,6 +424,12 @@ pub struct BackupConfig {
     pub schedule: Option<String>,
     pub keep_count: usize,
     pub world_only: bool,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        BackupConfig { enabled: false, schedule: None, keep_count: 10, world_only: false }
+    }
 }
 
 /// Used when backups are enabled without a schedule — daily at 3am local time
@@ -539,18 +558,17 @@ pub async fn load_instance_dir(path: &std::path::Path) -> Option<(String, crate:
         if let Some(bad) = &repaired {
             tracing::info!("'{}': corrected Minecraft version {} → {}", id, bad, config.instance.minecraft_version);
         }
-        if filled || repaired.is_some() {
-            if let Ok(toml_str) = toml::to_string_pretty(&config) {
-                let _ = fs::write(&msm_toml, toml_str).await;
-            }
+        if (filled || repaired.is_some())
+            && let Err(e) = config.save(path)
+        {
+            tracing::warn!("'{}': {}", id, e);
         }
         config
     } else {
         // Auto-detect: only import if this looks like a NeoForge/Forge server
         let auto = auto_detect_config(path)?;
-        let toml_str = toml::to_string_pretty(&auto).ok()?;
-        if let Err(e) = fs::write(&msm_toml, toml_str).await {
-            tracing::warn!("Could not write auto-generated msm.toml for '{}': {}", id, e);
+        if let Err(e) = auto.save(path) {
+            tracing::warn!("Auto-detected '{}', but: {}", id, e);
         } else {
             tracing::info!("Auto-detected server at '{}', generated msm.toml", path.display());
         }
@@ -571,26 +589,7 @@ pub async fn load_instance_dir(path: &std::path::Path) -> Option<(String, crate:
 
     Some((
         id.clone(),
-        crate::state::InstanceState {
-            id,
-            instance_dir: path.to_path_buf(),
-            config: resolved,
-            status: crate::state::InstanceStatus::Stopped,
-            players: std::collections::HashSet::new(),
-            started_at: None,
-            log_buffer: std::collections::VecDeque::new(),
-            ram_mb: None,
-            tps: None,
-            restart_attempts: 0,
-            run_id: 0,
-        file_lock: Default::default(),
-            cpu_pct: None,
-            low_tps_streak: 0,
-            high_ram_alerted: false,
-            last_deaths: std::collections::HashMap::new(),
-            last_crash: None,
-            test_starting: false,
-        },
+        crate::state::InstanceState::new(id, path.to_path_buf(), resolved),
     ))
 }
 
@@ -618,9 +617,8 @@ fn auto_detect_config(dir: &std::path::Path) -> Option<InstanceConfig> {
     let loader = loader_info.as_ref().map(|i| i.loader.clone());
     let loader_version = loader_info.as_ref().and_then(|i| i.loader_version.clone());
 
-    Some(InstanceConfig {
-        restart: None,
-        instance: InstanceMeta {
+    Some(InstanceConfig::new(
+        InstanceMeta {
             name: id.clone(),
             display_name: None,
             minecraft_version,
@@ -630,21 +628,12 @@ fn auto_detect_config(dir: &std::path::Path) -> Option<InstanceConfig> {
             modrinth_project_id: None,
             modrinth_version_id: None,
         },
-        server: ServerConfig {
+        ServerConfig {
             path: dir.to_path_buf(),
             java_opts: None,
             java_path: None,
         },
-        backup: Some(BackupConfig {
-            enabled: false,
-            schedule: None,
-            keep_count: 10,
-            world_only: false,
-        }),
-        alerts: None,
-        schedules: vec![],
-        distribution: None,
-    })
+    ))
 }
 
 /// Older MSM versions read NeoForge 26.x (for Minecraft 26.x) as Minecraft "1.26.x", a version
@@ -789,8 +778,8 @@ async fn migrate_server_dir(instance_dir: &std::path::Path, config: &mut Instanc
 
     config.server.path = new_server_path.clone();
 
-    if let Ok(toml_str) = toml::to_string_pretty(config) {
-        let _ = fs::write(instance_dir.join("msm.toml"), toml_str).await;
+    if let Err(e) = config.save(instance_dir) {
+        tracing::warn!("Migration of '{}': {}", id, e);
     }
 
     tracing::info!(

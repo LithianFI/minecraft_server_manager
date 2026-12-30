@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +7,7 @@ use cron::Schedule;
 use tokio::task::JoinHandle;
 
 use crate::instance;
+use crate::scheduler::parse_cron;
 use crate::state::{AppState, InstanceStatus};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(1);
@@ -33,7 +33,7 @@ async fn run_restart_scheduler(state: Arc<AppState>) {
 
         for (instance_id, schedule_str, warning_secs) in running_with_schedule(&state).await {
             let schedule = parsed.entry(schedule_str.clone()).or_insert_with(|| {
-                Schedule::from_str(&normalize_cron(&schedule_str))
+                parse_cron(&schedule_str)
                     .inspect_err(|e| {
                         tracing::warn!("Invalid restart schedule for '{}': '{}' — {}", instance_id, schedule_str, e)
                     })
@@ -43,10 +43,9 @@ async fn run_restart_scheduler(state: Arc<AppState>) {
             let Some(restart_at) = schedule.as_ref().and_then(|s| countdown_due(s, last_check, now, warning)) else {
                 continue;
             };
-            if !countdowns.contains_key(&instance_id) {
-                let task = tokio::spawn(count_down_and_restart(state.clone(), instance_id.clone(), schedule_str, restart_at));
-                countdowns.insert(instance_id, task);
-            }
+            countdowns.entry(instance_id.clone()).or_insert_with(|| {
+                tokio::spawn(count_down_and_restart(state.clone(), instance_id, schedule_str, restart_at))
+            });
         }
         last_check = now;
     }
@@ -147,10 +146,6 @@ async fn do_restart(state: &Arc<AppState>, instance_id: &str) {
     }
 }
 
-fn normalize_cron(schedule: &str) -> String {
-    let fields: Vec<&str> = schedule.split_whitespace().collect();
-    if fields.len() == 5 { format!("0 {}", schedule) } else { schedule.to_string() }
-}
 
 #[cfg(test)]
 mod tests {
@@ -159,7 +154,7 @@ mod tests {
 
     #[test]
     fn countdown_begins_once_at_the_warning_time() {
-        let schedule = Schedule::from_str(&normalize_cron("0 4 * * *")).unwrap();
+        let schedule = parse_cron("0 4 * * *").unwrap();
         let at = |h, m, s| Utc.with_ymd_and_hms(2026, 12, 30, h, m, s).unwrap();
         let warning = chrono::Duration::seconds(300);
         let due = |from, to| countdown_due(&schedule, from, to, warning);

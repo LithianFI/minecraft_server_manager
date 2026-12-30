@@ -8,12 +8,34 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::config::{data_dir, load_instance_dir};
-use crate::state::{AppState, InstanceInfo, InstanceStatus, WsEvent};
+use crate::state::{AppState, InstanceInfo, InstanceState, InstanceStatus, WsEvent};
 
 const MSM_TOML: &str = "msm.toml";
 
 fn is_stopped(status: &InstanceStatus) -> bool {
     matches!(status, InstanceStatus::Stopped | InstanceStatus::Crashed)
+}
+
+/// Instance ID for a name: "My Server!" → "my-server".
+pub fn slugify(name: &str) -> String {
+    name.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}
+
+/// Saves a new instance's config and adds it to MSM.
+pub async fn register(state: &AppState, id: String, config: crate::config::InstanceConfig) -> Result<InstanceInfo, String> {
+    let instance_dir = data_dir().join("instances").join(&id);
+    tokio::fs::create_dir_all(&instance_dir)
+        .await
+        .map_err(|e| format!("Failed to create instance directory: {}", e))?;
+    config.save(&instance_dir)?;
+    let inst = InstanceState::new(id.clone(), instance_dir, config);
+    let info = InstanceInfo::from(&inst);
+    state.instances.write().await.insert(id, inst);
+    Ok(info)
 }
 
 // ── Duplicate ─────────────────────────────────────────────────────────────────
@@ -103,10 +125,7 @@ async fn write_metadata(source_meta: &Path, new_meta: &Path, config: &crate::con
     .await
     .map_err(|e| format!("Copy task failed: {}", e))??;
 
-    let toml_str = toml::to_string_pretty(config).map_err(|e| e.to_string())?;
-    tokio::fs::write(new_meta.join(MSM_TOML), toml_str)
-        .await
-        .map_err(|e| format!("Failed to write msm.toml: {}", e))
+    config.save(new_meta)
 }
 
 async fn remove_partial(meta: &Path, server: &Path) {
@@ -252,6 +271,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn makes_ids_from_names() {
+        assert_eq!(slugify("My  Server (1.21)!"), "my-server-1-21");
+        assert_eq!(slugify("../etc"), "etc");
+        assert_eq!(slugify("ÄMPÄRI"), "ämpäri");
+        assert_eq!(slugify("!!"), "");
     }
 
     #[test]

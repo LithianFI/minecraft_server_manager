@@ -133,10 +133,10 @@ async fn start(state: Arc<AppState>, instance_id: &str, kind: StartKind) -> Resu
 
     {
         let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.get_mut(instance_id) {
-            if inst.last_crash.take().is_some() {
-                let _ = state.log_tx.send(WsEvent::CrashCleared { instance_id: instance_id.to_string() });
-            }
+        if let Some(inst) = instances.get_mut(instance_id)
+            && inst.last_crash.take().is_some()
+        {
+            let _ = state.log_tx.send(WsEvent::CrashCleared { instance_id: instance_id.to_string() });
         }
     }
 
@@ -542,7 +542,7 @@ fn parse_player_event(line: &str, suffix: &str) -> Option<String> {
     if !line.contains(suffix) {
         return None;
     }
-    let msg = line.splitn(2, "]: ").nth(1)?;
+    let msg = line.split_once("]: ")?.1;
     let name = msg.strip_suffix(&format!(" {}", suffix))?;
     // Basic sanity check: player names are 3-16 alphanumeric/underscore chars
     if name.len() >= 2 && name.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -554,7 +554,7 @@ fn parse_player_event(line: &str, suffix: &str) -> Option<String> {
 
 // Parses gravestone mod log: "Placed PlayerName's gravestone at (X, Y, Z) in minecraft:overworld"
 fn parse_gravestone_death(line: &str) -> Option<(String, i32, i32, i32, String)> {
-    let msg = line.splitn(2, "]: ").nth(1)?;
+    let msg = line.split_once("]: ")?.1;
     let rest = msg.strip_prefix("Placed ")?;
     let apostrophe = rest.find("'s gravestone at (")?;
     let player = rest[..apostrophe].to_string();
@@ -573,7 +573,7 @@ fn parse_vanilla_death(line: &str) -> Option<String> {
     if !line.contains("[Server thread/INFO]") {
         return None;
     }
-    let msg = line.splitn(2, "]: ").nth(1)?;
+    let msg = line.split_once("]: ")?.1;
     let space_pos = msg.find(' ')?;
     let name = &msg[..space_pos];
     if name.len() < 2 || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
@@ -714,7 +714,7 @@ pub async fn send_command(
     }
 }
 
-async fn ensure_eula(server_path: &PathBuf) -> Result<(), String> {
+async fn ensure_eula(server_path: &std::path::Path) -> Result<(), String> {
     let eula_path = server_path.join("eula.txt");
     let accepted = tokio::fs::read_to_string(&eula_path)
         .await
@@ -746,12 +746,7 @@ mod tests {
             "[instance]\nname='a'\nminecraft_version='1.21.1'\nport=25565\n[server]\npath='{}'\n", dir.display()
         )).unwrap();
         config.restart = Some(RestartConfig { auto_restart: true, max_attempts: 3, delay_secs: 1, ..Default::default() });
-        let inst = crate::state::InstanceState {
-            id: "a".into(), instance_dir: dir.clone(), config, status: InstanceStatus::Stopped,
-            players: Default::default(), started_at: None, log_buffer: Default::default(), ram_mb: None,
-            tps: None, cpu_pct: None, restart_attempts: 0, run_id: 0, file_lock: Default::default(), low_tps_streak: 0,
-            high_ram_alerted: false, last_deaths: Default::default(), last_crash: None, test_starting: false,
-        };
+        let inst = crate::state::InstanceState::new("a".into(), dir.clone(), config);
         let state = Arc::new(AppState {
             instances: tokio::sync::RwLock::new([("a".to_string(), inst)].into()),
             processes: Default::default(),

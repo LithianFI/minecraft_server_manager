@@ -89,7 +89,7 @@ pub async fn run_ram_task(state: Arc<AppState>, instance_id: String, pid: u32) {
 
         // Servers without a TPS command get a RAM-only DB row every 60 s (every 6th iteration);
         // the others write their rows from TPS parsing in instance.rs.
-        if iter % 6 == 0 && !has_tps {
+        if iter.is_multiple_of(6) && !has_tps {
             state.metrics_db.record_metric(
                 &instance_id,
                 chrono::Utc::now().timestamp(),

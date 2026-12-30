@@ -140,10 +140,10 @@ pub fn find_java(target: u32) -> Option<PathBuf> {
     }
 
     // SDKMAN: ~/.sdkman/candidates/java/
-    if let Some(home) = dirs::home_dir() {
-        if let Some(p) = search_sdkman(&home.join(".sdkman/candidates/java"), target) {
-            return Some(p);
-        }
+    if let Some(home) = dirs::home_dir()
+        && let Some(p) = search_sdkman(&home.join(".sdkman/candidates/java"), target)
+    {
+        return Some(p);
     }
 
     // Homebrew on Linux/macOS: /opt/homebrew/opt/openjdk@{ver}/bin/java
@@ -210,10 +210,10 @@ fn version_from_dir_name(name: &str) -> Option<u32> {
         "graalvm-jdk-", "liberica-", "sapmachine-", "semeru-",
     ];
     for prefix in PREFIXES {
-        if let Some(rest) = name.strip_prefix(prefix) {
-            if let Ok(ver) = rest.split(['-', '.']).next().unwrap_or("").parse::<u32>() {
-                return Some(ver);
-            }
+        if let Some(rest) = name.strip_prefix(prefix)
+            && let Ok(ver) = rest.split(['-', '.']).next().unwrap_or("").parse::<u32>()
+        {
+            return Some(ver);
         }
     }
     None

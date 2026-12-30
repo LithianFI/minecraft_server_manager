@@ -59,6 +59,32 @@ pub struct InstanceState {
     pub test_starting: bool,
 }
 
+impl InstanceState {
+    /// A stopped instance.
+    pub fn new(id: String, instance_dir: PathBuf, config: InstanceConfig) -> Self {
+        InstanceState {
+            id,
+            instance_dir,
+            config,
+            status: InstanceStatus::Stopped,
+            players: HashSet::new(),
+            started_at: None,
+            log_buffer: VecDeque::new(),
+            ram_mb: None,
+            tps: None,
+            cpu_pct: None,
+            restart_attempts: 0,
+            run_id: 0,
+            file_lock: Default::default(),
+            low_tps_streak: 0,
+            high_ram_alerted: false,
+            last_deaths: HashMap::new(),
+            last_crash: None,
+            test_starting: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct InstanceInfo {
     pub id: String,
