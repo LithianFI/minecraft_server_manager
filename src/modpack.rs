@@ -788,7 +788,7 @@ fn override_paths(bytes: &[u8]) -> Result<Vec<String>, String> {
     for i in 0..archive.len() {
         let entry = archive.by_index(i).map_err(|e| format!("ZIP read error: {}", e))?;
         if entry.is_dir() { continue; }
-        let name = entry.name();
+        let name = entry.name().map_err(|e| format!("ZIP read error: {}", e))?;
         if let Some(rel) = name.strip_prefix("overrides/").or_else(|| name.strip_prefix("server-overrides/")) {
             if !rel.is_empty() { paths.push(rel.to_string()); }
         }
@@ -821,7 +821,7 @@ fn extract_overrides(bytes: &[u8], dest: &Path) -> Result<(), String> {
         let mut entry = archive.by_index(i)
             .map_err(|e| format!("ZIP read error: {}", e))?;
 
-        let raw = entry.name().to_string();
+        let raw = entry.name().map_err(|e| format!("ZIP read error: {}", e))?.into_owned();
 
         let relative = if let Some(s) = raw.strip_prefix("overrides/") {
             s
@@ -880,7 +880,8 @@ fn slugify(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{check_file_name, safe_pack_path};
+    use super::{check_file_name, extract_overrides, override_paths, safe_pack_path};
+    use std::io::Write;
     use std::path::Path;
 
     #[test]
@@ -904,5 +905,35 @@ mod tests {
         for bad in ["../evil.jar", "mods/../../evil", "/etc/passwd", "", "./mods/x.jar"] {
             assert!(safe_pack_path(root, bad).is_err(), "{bad} should be refused");
         }
+    }
+
+    fn pack(entries: &[(&str, &str)]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, content) in entries {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(content.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn extracts_server_overrides_only() {
+        let dir = std::env::temp_dir().join(format!("msm-overrides-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bytes = pack(&[
+            ("modrinth.index.json", "{}"),
+            ("overrides/config/a.toml", "a = 1"),
+            ("overrides/config/b.toml", "both"),
+            ("server-overrides/config/b.toml", "server"),
+            ("client-overrides/options.txt", "client"),
+        ]);
+        extract_overrides(&bytes, &dir).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("config/a.toml")).unwrap(), "a = 1");
+        assert_eq!(std::fs::read_to_string(dir.join("config/b.toml")).unwrap(), "server");
+        assert!(!dir.join("options.txt").exists() && !dir.join("modrinth.index.json").exists());
+        assert_eq!(override_paths(&bytes).unwrap(), ["config/a.toml", "config/b.toml", "config/b.toml"]);
+
+        assert!(extract_overrides(&pack(&[("overrides/../../evil", "x")]), &dir).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

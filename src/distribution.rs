@@ -191,10 +191,11 @@ fn client_override_entries(mrpack: &Path) -> Result<Vec<(String, String, bool)>,
         for i in 0..archive.len() {
             let entry = archive.by_index(i).map_err(|e| e.to_string())?;
             if entry.is_dir() { continue; }
-            if let Some(rel) = entry.name().strip_prefix(prefix) {
+            let name = entry.name().map_err(|e| e.to_string())?;
+            if let Some(rel) = name.strip_prefix(prefix) {
                 // Same safety rule as installing a pack: plain relative paths only
                 if !rel.is_empty() && crate::modpack::safe_pack_path(Path::new("/"), rel).is_ok() {
-                    by_path.insert(rel.to_string(), (entry.name().to_string(), prefix == "client-overrides/"));
+                    by_path.insert(rel.to_string(), (name.to_string(), prefix == "client-overrides/"));
                 }
             }
         }
