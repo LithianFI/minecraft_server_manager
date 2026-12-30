@@ -25,11 +25,25 @@ pub async fn wait_until_stopped(state: &AppState, instance_id: &str) -> bool {
     .is_ok()
 }
 
-/// Marks the instance as starting and returns the new run's ID. The check that nothing else is
-/// up and the status change happen under one lock, so two starts can't both go ahead.
-/// `after_run` limits an auto-restart to the crashed run it belongs to.
-async fn claim_start(state: &AppState, instance_id: &str, after_run: Option<u64>) -> Result<u64, String> {
-    let run_id = {
+enum StartKind {
+    Normal,
+    /// Test start by an update, which itself holds the instance's file lock
+    DuringUpdate,
+    /// Only valid while the crashed run it belongs to is still the latest one
+    AutoRestart { after_run: u64 },
+}
+
+/// A run that was cleared to start.
+struct Run {
+    id: u64,
+    stdin_rx: mpsc::UnboundedReceiver<String>,
+}
+
+/// Marks the instance as starting. The check that nothing else is up and the status change
+/// happen under one lock, so two starts can't both go ahead. The command channel is registered
+/// at the same time, so a stop sent before the process is up still reaches it.
+async fn claim_start(state: &AppState, instance_id: &str, kind: StartKind) -> Result<Run, String> {
+    let run = {
         let mut instances = state.instances.write().await;
         for inst in instances.values() {
             if inst.status == InstanceStatus::Stopping {
@@ -48,35 +62,57 @@ async fn claim_start(state: &AppState, instance_id: &str, after_run: Option<u64>
         let inst = instances
             .get_mut(instance_id)
             .ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
-        if after_run.is_some_and(|run| run != inst.run_id) {
+        if matches!(kind, StartKind::AutoRestart { after_run } if after_run != inst.run_id) {
             return Err("it was started or changed in the meantime".to_string());
+        }
+        if !matches!(kind, StartKind::DuringUpdate) && inst.file_lock.try_lock().is_err() {
+            return Err(FILES_IN_USE.to_string());
         }
         inst.run_id += 1;
         inst.status = InstanceStatus::Starting;
         inst.started_at = Some(chrono::Utc::now());
         inst.players.clear();
         inst.log_buffer.clear();
-        inst.run_id
+        let id = inst.run_id;
+        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
+        state.processes.lock().await.insert(instance_id.to_string(), ProcessHandle { stdin_tx });
+        Run { id, stdin_rx }
     };
     let _ = state.log_tx.send(WsEvent::StateChanged {
         instance_id: instance_id.to_string(),
         status: InstanceStatus::Starting,
     });
-    Ok(run_id)
+    Ok(run)
 }
 
-/// Stops a crashed instance's pending auto-restart from firing. Call before changing its files,
-/// which is allowed while crashed.
-pub async fn cancel_pending_restart(state: &AppState, instance_id: &str) {
-    if let Some(inst) = state.instances.write().await.get_mut(instance_id)
-        && inst.status == InstanceStatus::Crashed
-    {
-        inst.run_id += 1;
+pub const FILES_IN_USE: &str = "The server is being updated, restored or copied. Try again when that has finished.";
+
+/// Reserves a stopped server's files for an update, restore or copy. Until the guard is dropped
+/// the server can't be started; a pending auto-restart after a crash is cancelled for good.
+pub async fn lock_files(state: &AppState, instance_id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    let mut instances = state.instances.write().await;
+    let inst = instances
+        .get_mut(instance_id)
+        .ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+    if !matches!(inst.status, InstanceStatus::Stopped | InstanceStatus::Crashed) {
+        return Err("Stop the server first.".to_string());
     }
+    let guard = inst.file_lock.clone().try_lock_owned().map_err(|_| FILES_IN_USE.to_string())?;
+    inst.run_id += 1;
+    Ok(guard)
 }
 
 pub async fn start_instance(state: Arc<AppState>, instance_id: &str) -> Result<(), String> {
-    let run_id = claim_start(&state, instance_id, None).await?;
+    start(state, instance_id, StartKind::Normal).await
+}
+
+/// Starts the server from within an update that holds its file lock.
+pub async fn start_during_update(state: Arc<AppState>, instance_id: &str) -> Result<(), String> {
+    start(state, instance_id, StartKind::DuringUpdate).await
+}
+
+async fn start(state: Arc<AppState>, instance_id: &str, kind: StartKind) -> Result<(), String> {
+    let run = claim_start(&state, instance_id, kind).await?;
     let (server_path, java_opts, java_path) = {
         let instances = state.instances.read().await;
         let inst = instances
@@ -90,6 +126,7 @@ pub async fn start_instance(state: Arc<AppState>, instance_id: &str) -> Result<(
     };
 
     if let Err(e) = ensure_eula(&server_path).await {
+        state.processes.lock().await.remove(instance_id);
         set_status(&state, instance_id, InstanceStatus::Stopped).await;
         return Err(e);
     }
@@ -104,7 +141,7 @@ pub async fn start_instance(state: Arc<AppState>, instance_id: &str) -> Result<(
     }
 
     let id = instance_id.to_string();
-    tokio::spawn(run_with_restart(state.clone(), id, server_path, java_opts, java_path, run_id));
+    tokio::spawn(run_with_restart(state.clone(), id, server_path, java_opts, java_path, run));
 
     tracing::info!("Starting instance '{}'", instance_id);
     Ok(())
@@ -118,23 +155,16 @@ async fn run_with_restart(
     server_path: PathBuf,
     java_opts: Option<String>,
     java_path: Option<String>,
-    mut run_id: u64,
+    mut run: Run,
 ) {
     loop {
-        let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
-        state
-            .processes
-            .lock()
-            .await
-            .insert(instance_id.clone(), ProcessHandle { stdin_tx });
-
         run_instance_task(
             state.clone(),
             instance_id.clone(),
             server_path.clone(),
             java_opts.clone(),
             java_path.clone(),
-            stdin_rx,
+            run.stdin_rx,
         )
         .await;
 
@@ -175,8 +205,8 @@ async fn run_with_restart(
         tokio::time::sleep(Duration::from_secs(delay_secs)).await;
 
         // Re-prepare state for the next run
-        run_id = match claim_start(&state, &instance_id, Some(run_id)).await {
-            Ok(id) => id,
+        run = match claim_start(&state, &instance_id, StartKind::AutoRestart { after_run: run.id }).await {
+            Ok(run) => run,
             Err(e) => {
                 tracing::info!("Auto-restart of '{}' skipped: {}", instance_id, e);
                 break;
@@ -223,9 +253,8 @@ async fn run_instance_task(
         Ok(c) => c,
         Err(e) => {
             tracing::error!("Failed to start {}: {}", run_sh.display(), e);
+            state.processes.lock().await.remove(&instance_id);
             set_status(&state, &instance_id, InstanceStatus::Crashed).await;
-            let mut processes = state.processes.lock().await;
-            processes.remove(&instance_id);
             return;
         }
     };
@@ -372,7 +401,8 @@ async fn process_log_line(state: &AppState, instance_id: &str, line: &str) {
         timestamp,
     });
 
-    if line.contains("Done (") && line.contains("! For help, type") {
+    // Not when a stop was already sent during startup: the server is on its way down then
+    if line.contains("Done (") && line.contains("! For help, type") && is_starting(state, instance_id).await {
         set_status(state, instance_id, InstanceStatus::Running).await;
         state.metrics_db.record_event(instance_id, chrono::Utc::now().timestamp(), "started");
         let (server_path, instance_dir) = {
@@ -593,6 +623,10 @@ fn parse_vanilla_death(line: &str) -> Option<String> {
     }
 }
 
+async fn is_starting(state: &AppState, instance_id: &str) -> bool {
+    state.instances.read().await.get(instance_id).is_some_and(|i| i.status == InstanceStatus::Starting)
+}
+
 async fn set_status(state: &AppState, instance_id: &str, status: InstanceStatus) {
     {
         let mut instances = state.instances.write().await;
@@ -715,7 +749,7 @@ mod tests {
         let inst = crate::state::InstanceState {
             id: "a".into(), instance_dir: dir.clone(), config, status: InstanceStatus::Stopped,
             players: Default::default(), started_at: None, log_buffer: Default::default(), ram_mb: None,
-            tps: None, cpu_pct: None, restart_attempts: 0, run_id: 0, low_tps_streak: 0,
+            tps: None, cpu_pct: None, restart_attempts: 0, run_id: 0, file_lock: Default::default(), low_tps_streak: 0,
             high_ram_alerted: false, last_deaths: Default::default(), last_crash: None, test_starting: false,
         };
         let state = Arc::new(AppState {
@@ -783,9 +817,37 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(starts(&dir), 2, "restarted once by itself");
         wait_for(&state, InstanceStatus::Crashed).await;
-        cancel_pending_restart(&state, "a").await;
+        drop(lock_files(&state, "a").await.unwrap());
         tokio::time::sleep(Duration::from_millis(1500)).await;
         assert_eq!(starts(&dir), 2, "no restart after cancelling");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_right_after_start_is_not_lost() {
+        let (state, dir) = server("stop", RUNS_UNTIL_STOPPED);
+        start_instance(state.clone(), "a").await.unwrap();
+        stop_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Stopped).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cannot_start_while_files_are_changing() {
+        let (state, dir) = server("locked", RUNS_UNTIL_STOPPED);
+        let guard = lock_files(&state, "a").await.unwrap();
+        assert!(start_instance(state.clone(), "a").await.is_err());
+        assert!(lock_files(&state, "a").await.is_err(), "one operation at a time");
+        start_during_update(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Running).await;
+        stop_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Stopped).await;
+
+        drop(guard);
+        start_instance(state.clone(), "a").await.unwrap();
+        assert!(lock_files(&state, "a").await.is_err(), "not while the server is up");
+        stop_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Stopped).await;
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

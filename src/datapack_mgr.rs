@@ -375,6 +375,7 @@ pub async fn add_datapack(
     let file = version.files.iter().find(|f| f.primary)
         .or_else(|| version.files.first())
         .ok_or_else(|| format!("No files found for version {}", version_id))?;
+    crate::modpack::check_file_name(&file.filename)?;
 
     let bytes = client
         .get(&file.url)
@@ -444,6 +445,7 @@ pub async fn apply_update(
     server_path: &Path,
     lock: &mut DatapackLock,
 ) -> Result<(), String> {
+    crate::modpack::check_file_name(&update.filename)?;
     let datapacks_dir = find_datapacks_dir(server_path);
 
     let old_filename = lock

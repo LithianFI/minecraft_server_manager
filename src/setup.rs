@@ -320,7 +320,10 @@ pub async fn update_server_version(
     };
 
     // Validate: must be stopped
-    crate::instance::cancel_pending_restart(&state, &instance_id).await;
+    let files = match crate::instance::lock_files(&state, &instance_id).await {
+        Ok(guard) => guard,
+        Err(e) => { send_fail(e); return; }
+    };
     let (server_path, instance_dir, loader, old_mc, old_loader_version) = {
         let instances = state.instances.read().await;
         let inst = match instances.get(&instance_id) {
@@ -451,6 +454,7 @@ pub async fn update_server_version(
     };
 
     send_log(format!("Updated to {} {} (MC {}).", loader_name(&loader), loader_version, minecraft_version));
+    drop(files);
     let _ = state.log_tx.send(WsEvent::UpdateDone {
         instance_id: instance_id.clone(),
         minecraft_version,
@@ -514,7 +518,7 @@ async fn step_back_until_started(
     let mut tried = 0;
     loop {
         send_log(format!("Test-starting the server on {} {}…", name, current));
-        if let Err(e) = crate::instance::start_instance(state.clone(), instance_id).await {
+        if let Err(e) = crate::instance::start_during_update(state.clone(), instance_id).await {
             send_log(format!("⚠ Skipped the test start: {}", e));
             return Ok(current);
         }

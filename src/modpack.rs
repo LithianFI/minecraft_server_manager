@@ -269,6 +269,7 @@ async fn do_import(state: &Arc<AppState>, req: ImportRequest) -> Result<(), Stri
         tps: None,
         restart_attempts: 0,
         run_id: 0,
+        file_lock: Default::default(),
         cpu_pct: None,
         low_tps_streak: 0,
         high_ram_alerted: false,
@@ -388,7 +389,7 @@ async fn do_update_modpack(
         let _ = state.log_tx.send(WsEvent::UpdateLog { instance_id: instance_id.to_string(), message: msg.to_string() });
     };
 
-    crate::instance::cancel_pending_restart(state, instance_id).await;
+    let _files = crate::instance::lock_files(state, instance_id).await?;
     let (server_path, instance_dir, project_id, stored_version, old_mc, old_loader, old_loader_version) = {
         let instances = state.instances.read().await;
         let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
@@ -712,6 +713,12 @@ pub(crate) fn safe_pack_path(root: &Path, relative: &str) -> Result<PathBuf, Str
     if ok { Ok(root.join(rel)) } else { Err(format!("Unsafe path in modpack: {}", relative)) }
 }
 
+/// Checks a download's file name from an API response: a plain name, never a path.
+pub(crate) fn check_file_name(name: &str) -> Result<(), String> {
+    let is_plain = Path::new(name).file_name().is_some_and(|n| n == name) && !name.contains(['/', '\\']);
+    if is_plain { Ok(()) } else { Err(format!("Unsafe file name: {}", name)) }
+}
+
 fn sha512_of_file(path: &Path) -> Option<String> {
     let mut file = std::fs::File::open(path).ok()?;
     let mut hasher = Sha512::new();
@@ -873,7 +880,7 @@ fn slugify(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_pack_path;
+    use super::{check_file_name, safe_pack_path};
     use std::path::Path;
 
     #[test]
@@ -881,6 +888,14 @@ mod tests {
         let root = Path::new("/srv/pack");
         assert_eq!(safe_pack_path(root, "mods/create.jar").unwrap(), root.join("mods/create.jar"));
         assert_eq!(safe_pack_path(root, "config/a b.toml").unwrap(), root.join("config/a b.toml"));
+    }
+
+    #[test]
+    fn accepts_only_plain_file_names() {
+        assert!(check_file_name("create-1.21.1-6.0.4 (fix).jar").is_ok());
+        for bad in ["", ".", "..", "../x.jar", "/etc/x.jar", "a/b.jar", "x.jar/", "..\\x.jar"] {
+            assert!(check_file_name(bad).is_err(), "{bad} should be refused");
+        }
     }
 
     #[test]

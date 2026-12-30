@@ -613,6 +613,7 @@ pub async fn add_mod(
         let file = version.files.iter().find(|f| f.primary)
             .or_else(|| version.files.first())
             .ok_or_else(|| format!("No files found for version {}", vid))?;
+        crate::modpack::check_file_name(&file.filename)?;
 
         // Download
         let bytes = client
@@ -774,6 +775,7 @@ pub async fn apply_update(
 
 /// Downloads the update's jar and checks its hash, without touching the server.
 pub async fn download_update(client: &reqwest::Client, update: &ModUpdate) -> Result<Vec<u8>, String> {
+    crate::modpack::check_file_name(&update.filename)?;
     let bytes = client
         .get(&update.download_url)
         .header("User-Agent", UA)

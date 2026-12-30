@@ -440,7 +440,7 @@ pub async fn restore_backup(
         return Err("Invalid backup filename".to_string());
     }
 
-    crate::instance::cancel_pending_restart(state, instance_id).await;
+    let _files = crate::instance::lock_files(state, instance_id).await?;
     let server_path = {
         let instances = state.instances.read().await;
         let inst = instances

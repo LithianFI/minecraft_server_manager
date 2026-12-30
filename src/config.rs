@@ -583,6 +583,7 @@ pub async fn load_instance_dir(path: &std::path::Path) -> Option<(String, crate:
             tps: None,
             restart_attempts: 0,
             run_id: 0,
+        file_lock: Default::default(),
             cpu_pct: None,
             low_tps_streak: 0,
             high_ram_alerted: false,

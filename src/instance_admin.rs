@@ -26,15 +26,13 @@ pub async fn duplicate(
     new_id: &str,
     display_name: &str,
 ) -> Result<InstanceInfo, String> {
+    let _files = crate::instance::lock_files(state, source_id).await?;
     let (mut config, source_server, source_meta) = {
         let instances = state.instances.read().await;
         if instances.contains_key(new_id) {
             return Err(format!("An instance named '{}' already exists", new_id));
         }
         let src = instances.get(source_id).ok_or_else(|| format!("Instance '{}' not found", source_id))?;
-        if !is_stopped(&src.status) {
-            return Err("Stop the server before duplicating it.".to_string());
-        }
         (src.config.clone(), src.config.server.path.clone(), src.instance_dir.clone())
     };
 
@@ -171,6 +169,9 @@ pub async fn delete(state: &Arc<AppState>, id: &str, opts: DeleteOptions) -> Res
         let inst = instances.get(id).ok_or_else(|| format!("Instance '{}' not found", id))?;
         if !is_stopped(&inst.status) || has_process {
             return Err("Stop the server before deleting it.".to_string());
+        }
+        if inst.file_lock.try_lock().is_err() {
+            return Err(crate::instance::FILES_IN_USE.to_string());
         }
         let server_path = inst.config.server.path.clone();
         let in_meta_dir = server_path.starts_with(&inst.instance_dir);

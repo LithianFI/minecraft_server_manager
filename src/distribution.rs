@@ -698,9 +698,10 @@ fn not_found() -> Response {
     (StatusCode::NOT_FOUND, "Not found").into_response()
 }
 
+/// The details only go to the log: these pages are public.
 fn pack_error(e: String) -> Response {
     tracing::warn!("Player pack: {}", e);
-    (StatusCode::SERVICE_UNAVAILABLE, format!("The mod list is temporarily unavailable: {}", e)).into_response()
+    (StatusCode::SERVICE_UNAVAILABLE, "The mod list is temporarily unavailable. Try again in a few minutes.").into_response()
 }
 
 pub async fn pack_redirect(UrlPath(token): UrlPath<String>) -> Redirect {

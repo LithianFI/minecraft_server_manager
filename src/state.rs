@@ -48,6 +48,8 @@ pub struct InstanceState {
     pub restart_attempts: u32,
     /// Changes with every start, so a pending auto-restart can tell it has been overtaken
     pub run_id: u64,
+    /// Held while an update, restore or copy works on the server's files; blocks starting it
+    pub file_lock: Arc<Mutex<()>>,
     pub low_tps_streak: u32,
     pub high_ram_alerted: bool,
     pub last_deaths: HashMap<String, DeathInfo>,

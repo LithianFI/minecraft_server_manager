@@ -31,6 +31,14 @@ fn err(code: StatusCode, msg: impl ToString) -> (StatusCode, Json<ApiError>) {
     (code, Json(ApiError { error: msg.to_string() }))
 }
 
+/// Runs file work in its own task: a handler is dropped halfway when the browser disconnects,
+/// which would release the instance's file lock while files are still being moved.
+async fn run_to_completion<T: Send + 'static>(
+    work: impl Future<Output = Result<T, String>> + Send + 'static,
+) -> Result<T, String> {
+    tokio::spawn(work).await.unwrap_or_else(|e| Err(format!("Task failed: {}", e)))
+}
+
 /// Applies a change to an instance's settings. They only change in memory once msm.toml is saved.
 async fn update_config(state: &AppState, id: &str, change: impl FnOnce(&mut InstanceConfig)) -> ApiResult<StatusCode> {
     let mut instances = state.instances.write().await;
@@ -258,6 +266,7 @@ pub async fn add_instance(
         tps: None,
         restart_attempts: 0,
         run_id: 0,
+        file_lock: Default::default(),
         cpu_pct: None,
         low_tps_streak: 0,
         high_ram_alerted: false,
@@ -292,8 +301,8 @@ pub async fn duplicate_instance(
         return Err(err(StatusCode::BAD_REQUEST, "Invalid instance ID"));
     }
     let display_name = req.display_name.trim();
-    let display_name = if display_name.is_empty() { new_id.as_str() } else { display_name };
-    instance_admin::duplicate(&state, &id, &new_id, display_name)
+    let display_name = if display_name.is_empty() { new_id.clone() } else { display_name.to_string() };
+    run_to_completion(async move { instance_admin::duplicate(&state, &id, &new_id, &display_name).await })
         .await
         .map(Json)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))
@@ -349,7 +358,7 @@ pub async fn restore_backup(
     State(state): State<Arc<AppState>>,
     Path((id, filename)): Path<(String, String)>,
 ) -> ApiResult<Json<backup::RestoreOutcome>> {
-    backup::restore_backup(&state, &id, &filename)
+    run_to_completion(async move { backup::restore_backup(&state, &id, &filename).await })
         .await
         .map(Json)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))
