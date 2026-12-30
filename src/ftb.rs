@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -150,17 +150,7 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
 
     for (i, file) in server_files.iter().enumerate() {
         // Resolve destination: path field is like "mods", "config", etc.
-        let clean = file.path.trim_matches('/').trim_start_matches('.').trim_matches('/');
-        let dest = if clean.is_empty() {
-            server_path.join(&file.name)
-        } else {
-            server_path.join(clean).join(&file.name)
-        };
-
-        // Path traversal guard
-        if !dest.starts_with(&server_path) {
-            return Err(format!("Unsafe path in manifest: {}/{}", file.path, file.name));
-        }
+        let dest = file_destination(&server_path, &file.path, &file.name)?;
 
         if let Some(parent) = dest.parent() {
             tokio::fs::create_dir_all(parent).await
@@ -246,6 +236,7 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
         ram_mb: None,
         tps: None,
         restart_attempts: 0,
+        run_id: 0,
         cpu_pct: None,
         low_tps_streak: 0,
         high_ram_alerted: false,
@@ -261,6 +252,13 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
     Ok(())
 }
 
+/// Where a manifest file goes: `dir` is like "./config/" or "mods". Refuses `..`, so a bad
+/// manifest can't write outside the server directory.
+fn file_destination(server_path: &Path, dir: &str, name: &str) -> Result<PathBuf, String> {
+    let relative: Vec<&str> = dir.split('/').filter(|part| !matches!(*part, "" | ".")).chain([name]).collect();
+    crate::modpack::safe_pack_path(server_path, &relative.join("/"))
+}
+
 fn slugify(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
@@ -269,4 +267,22 @@ fn slugify(s: &str) -> String {
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>()
         .join("-")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn places_files_inside_the_server_only() {
+        let root = Path::new("/srv/a");
+        let dest = |dir, name| file_destination(root, dir, name);
+        assert_eq!(dest("./mods/", "x.jar").unwrap(), root.join("mods/x.jar"));
+        assert_eq!(dest("./", "x.txt").unwrap(), root.join("x.txt"));
+        assert_eq!(dest("", "x.txt").unwrap(), root.join("x.txt"));
+        assert_eq!(dest("./.hidden/sub", "x").unwrap(), root.join(".hidden/sub/x"));
+        for (dir, name) in [("../../home", "x"), ("mods/../..", "x"), ("mods", "../../x"), ("mods", "..")] {
+            assert!(dest(dir, name).is_err(), "{dir} {name}");
+        }
+    }
 }

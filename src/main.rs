@@ -24,7 +24,9 @@ mod sse;
 mod state;
 mod whitelist;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::{
     Router,
@@ -35,6 +37,9 @@ use axum::{
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 use state::AppState;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 const HTML: &str = include_str!("ui/index.html");
 const CSS: &str = include_str!("ui/style.css");
@@ -87,15 +92,23 @@ async fn main() {
         global_config.discord.as_ref().map(|d| d.notify.clone()).unwrap_or_default(),
     ));
 
+    // No overall limit, since big downloads take a while; just don't wait on a dead connection
+    let http_client = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .build()
+        .expect("failed to set up the HTTP client");
+
     let state = Arc::new(AppState {
         instances: RwLock::new(instances),
         processes: Mutex::new(Default::default()),
         log_tx,
         global_config,
         sessions: Default::default(),
+        login_limiter: Default::default(),
         client_packs: Default::default(),
         discord_notify,
-        http_client: reqwest::Client::new(),
+        http_client,
         metrics_db,
     });
 
@@ -186,13 +199,16 @@ async fn main() {
         .route("/api/homepage", get(api::homepage_summary))
         .route("/api/discord-notify", get(api::get_discord_notify).post(api::update_discord_notify))
         .layer(axum::middleware::from_fn_with_state(state.clone(), auth::require_auth))
+        .layer(axum::middleware::from_fn(auth::security_headers))
         .with_state(state.clone());
 
     auth::warn_if_open(&state);
 
     // Optional second port with only the player pages, safe to expose to the internet
     if let Some(pack_port) = state.global_config.web.as_ref().and_then(|w| w.pack_port) {
-        let pack_app = pack_routes(Router::new()).with_state(state.clone());
+        let pack_app = pack_routes(Router::new())
+            .layer(axum::middleware::from_fn(auth::security_headers))
+            .with_state(state.clone());
         match tokio::net::TcpListener::bind(format!("0.0.0.0:{}", pack_port)).await {
             Ok(listener) => {
                 tracing::info!("Player pages on port {}", pack_port);
@@ -236,7 +252,7 @@ async fn main() {
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
     // Not axum's graceful shutdown: it would wait forever on open SSE (/events) streams
     tokio::select! {
-        r = axum::serve(listener, app) => r.unwrap(),
+        r = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()) => r.unwrap(),
         _ = shutdown_signal(state.clone()) => {}
     }
 }

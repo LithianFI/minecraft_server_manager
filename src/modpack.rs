@@ -268,6 +268,7 @@ async fn do_import(state: &Arc<AppState>, req: ImportRequest) -> Result<(), Stri
         ram_mb: None,
         tps: None,
         restart_attempts: 0,
+        run_id: 0,
         cpu_pct: None,
         low_tps_streak: 0,
         high_ram_alerted: false,
@@ -387,6 +388,7 @@ async fn do_update_modpack(
         let _ = state.log_tx.send(WsEvent::UpdateLog { instance_id: instance_id.to_string(), message: msg.to_string() });
     };
 
+    crate::instance::cancel_pending_restart(state, instance_id).await;
     let (server_path, instance_dir, project_id, stored_version, old_mc, old_loader, old_loader_version) = {
         let instances = state.instances.read().await;
         let inst = instances.get(instance_id).ok_or_else(|| format!("Instance '{}' not found", instance_id))?;

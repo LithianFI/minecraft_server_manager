@@ -552,7 +552,8 @@ async fn modpack(
 #[poise::command(slash_command)]
 async fn ip(ctx: Context<'_>) -> Result<(), Error> {
     ctx.defer().await?;
-    let ip = reqwest::get("https://api.ipify.org")
+    let ip = ctx.data().state.http_client.get("https://api.ipify.org")
+        .send()
         .await?
         .text()
         .await?;

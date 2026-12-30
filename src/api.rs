@@ -31,6 +31,19 @@ fn err(code: StatusCode, msg: impl ToString) -> (StatusCode, Json<ApiError>) {
     (code, Json(ApiError { error: msg.to_string() }))
 }
 
+/// Applies a change to an instance's settings. They only change in memory once msm.toml is saved.
+async fn update_config(state: &AppState, id: &str, change: impl FnOnce(&mut InstanceConfig)) -> ApiResult<StatusCode> {
+    let mut instances = state.instances.write().await;
+    let inst = instances
+        .get_mut(id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
+    let mut config = inst.config.clone();
+    change(&mut config);
+    config.save(&inst.instance_dir).map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    inst.config = config;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ── Homepage (gethomepage.dev) ─────────────────────────────────────────────────
 
 #[derive(Serialize)]
@@ -244,6 +257,7 @@ pub async fn add_instance(
         ram_mb: None,
         tps: None,
         restart_attempts: 0,
+        run_id: 0,
         cpu_pct: None,
         low_tps_streak: 0,
         high_ram_alerted: false,
@@ -364,17 +378,35 @@ pub async fn download_backup(
     }
     let path = backup::backup_path(&id, &filename)
         .map_err(|e| (StatusCode::NOT_FOUND, e))?;
-    let bytes = tokio::fs::read(&path)
+    let file = tokio::fs::File::open(&path)
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let size = file
+        .metadata()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .len();
     let disposition = format!("attachment; filename=\"{}\"", filename);
     Ok((
         [
             ("content-type", "application/octet-stream".to_string()),
+            ("content-length", size.to_string()),
             ("content-disposition", disposition),
         ],
-        bytes,
+        stream_file(file),
     ))
+}
+
+/// Sends a file in chunks: backups can be larger than the available memory.
+fn stream_file(file: tokio::fs::File) -> axum::body::Body {
+    use tokio::io::AsyncReadExt;
+    const CHUNK_BYTES: usize = 256 * 1024;
+    axum::body::Body::from_stream(futures_util::stream::try_unfold(file, |mut file| async move {
+        let mut chunk = vec![0; CHUNK_BYTES];
+        let read = file.read(&mut chunk).await?;
+        chunk.truncate(read);
+        Ok::<_, std::io::Error>((read > 0).then_some((chunk, file)))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1551,14 +1583,6 @@ pub async fn update_restart_config(
     Path(id): Path<String>,
     Json(req): Json<RestartConfigRequest>,
 ) -> ApiResult<StatusCode> {
-    let instance_dir = {
-        let instances = state.instances.read().await;
-        instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?
-            .instance_dir.clone()
-    };
-
     let new_cfg = RestartConfig {
         auto_restart: req.auto_restart,
         max_attempts: req.max_attempts,
@@ -1567,16 +1591,10 @@ pub async fn update_restart_config(
         warning_secs: req.warning_secs,
     };
 
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.get_mut(&id) {
-            inst.config.restart = Some(new_cfg);
-            if let Ok(toml_str) = toml::to_string_pretty(&inst.config) {
-                let _ = std::fs::write(instance_dir.join("msm.toml"), toml_str);
-            }
-        }
-    }
-    Ok(StatusCode::NO_CONTENT)
+    update_config(&state, &id, |config| {
+        config.restart = Some(new_cfg);
+    })
+    .await
 }
 
 // ── Disk usage ────────────────────────────────────────────────────────────────
@@ -1864,29 +1882,16 @@ pub async fn update_alerts_config(
     Path(id): Path<String>,
     Json(req): Json<AlertConfigRequest>,
 ) -> ApiResult<StatusCode> {
-    let instance_dir = {
-        let instances = state.instances.read().await;
-        instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?
-            .instance_dir.clone()
-    };
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.get_mut(&id) {
-            inst.config.alerts = Some(crate::config::AlertConfig {
-                enabled: req.enabled,
-                tps_min: req.tps_min,
-                tps_consecutive: req.tps_consecutive,
-                ram_pct_max: req.ram_pct_max,
-                max_ram_mb: req.max_ram_mb,
-            });
-            if let Ok(toml_str) = toml::to_string_pretty(&inst.config) {
-                let _ = std::fs::write(instance_dir.join("msm.toml"), toml_str);
-            }
-        }
-    }
-    Ok(StatusCode::NO_CONTENT)
+    update_config(&state, &id, |config| {
+        config.alerts = Some(crate::config::AlertConfig {
+            enabled: req.enabled,
+            tps_min: req.tps_min,
+            tps_consecutive: req.tps_consecutive,
+            ram_pct_max: req.ram_pct_max,
+            max_ram_mb: req.max_ram_mb,
+        });
+    })
+    .await
 }
 
 // ── Schedules ─────────────────────────────────────────────────────────────────
@@ -1921,57 +1926,31 @@ pub async fn add_schedule(
     if req.name.trim().is_empty() || req.command.trim().is_empty() || req.interval_secs == 0 {
         return Err(err(StatusCode::BAD_REQUEST, "name, command and interval_secs are required"));
     }
-    let instance_dir = {
-        let instances = state.instances.read().await;
-        instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?
-            .instance_dir.clone()
-    };
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.get_mut(&id) {
-            // Replace if same name, otherwise append
-            let entry = crate::config::ScheduleEntry {
-                name: req.name.clone(),
-                interval_secs: req.interval_secs,
-                command: req.command,
-                enabled: req.enabled,
-            };
-            if let Some(pos) = inst.config.schedules.iter().position(|s| s.name == req.name) {
-                inst.config.schedules[pos] = entry;
-            } else {
-                inst.config.schedules.push(entry);
-            }
-            if let Ok(toml_str) = toml::to_string_pretty(&inst.config) {
-                let _ = std::fs::write(instance_dir.join("msm.toml"), toml_str);
-            }
+    update_config(&state, &id, |config| {
+        // Replace if same name, otherwise append
+        let entry = crate::config::ScheduleEntry {
+            name: req.name.clone(),
+            interval_secs: req.interval_secs,
+            command: req.command,
+            enabled: req.enabled,
+        };
+        if let Some(pos) = config.schedules.iter().position(|s| s.name == req.name) {
+            config.schedules[pos] = entry;
+        } else {
+            config.schedules.push(entry);
         }
-    }
-    Ok(StatusCode::NO_CONTENT)
+    })
+    .await
 }
 
 pub async fn delete_schedule(
     State(state): State<Arc<AppState>>,
     Path((id, name)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
-    let instance_dir = {
-        let instances = state.instances.read().await;
-        instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?
-            .instance_dir.clone()
-    };
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.get_mut(&id) {
-            inst.config.schedules.retain(|s| s.name != name);
-            if let Ok(toml_str) = toml::to_string_pretty(&inst.config) {
-                let _ = std::fs::write(instance_dir.join("msm.toml"), toml_str);
-            }
-        }
-    }
-    Ok(StatusCode::NO_CONTENT)
+    update_config(&state, &id, |config| {
+        config.schedules.retain(|s| s.name != name);
+    })
+    .await
 }
 
 // ── Player actions ────────────────────────────────────────────────────────────
@@ -2043,14 +2022,6 @@ pub async fn update_backup_config(
     Path(id): Path<String>,
     Json(req): Json<BackupConfigRequest>,
 ) -> ApiResult<StatusCode> {
-    let instance_dir = {
-        let instances = state.instances.read().await;
-        instances
-            .get(&id)
-            .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?
-            .instance_dir.clone()
-    };
-
     let new_cfg = BackupConfig {
         enabled: req.enabled,
         schedule: req.schedule.filter(|s| !s.trim().is_empty()),
@@ -2058,16 +2029,10 @@ pub async fn update_backup_config(
         world_only: req.world_only,
     };
 
-    {
-        let mut instances = state.instances.write().await;
-        if let Some(inst) = instances.get_mut(&id) {
-            inst.config.backup = Some(new_cfg);
-            if let Ok(toml_str) = toml::to_string_pretty(&inst.config) {
-                let _ = std::fs::write(instance_dir.join("msm.toml"), toml_str);
-            }
-        }
-    }
-    Ok(StatusCode::NO_CONTENT)
+    update_config(&state, &id, |config| {
+        config.backup = Some(new_cfg);
+    })
+    .await
 }
 
 // ── Discord notification toggles ──────────────────────────────────────────────
@@ -2082,21 +2047,17 @@ pub async fn get_discord_notify(
 pub async fn update_discord_notify(
     State(state): State<Arc<AppState>>,
     Json(body): Json<DiscordNotifyConfig>,
-) -> impl IntoResponse {
-    {
-        let mut cfg = state.discord_notify.write().await;
-        *cfg = body.clone();
-    }
+) -> ApiResult<StatusCode> {
     // Persist to config.toml if Discord is configured. Re-read the file rather than saving the
     // in-memory config, which also holds values from environment variables.
     if state.global_config.discord_bot().is_some() {
-        let saved = crate::config::GlobalConfig::load().and_then(|mut file_cfg| {
-            file_cfg.discord.get_or_insert_with(Default::default).notify = body;
-            file_cfg.save().map_err(|e| e.to_string())
-        });
-        if let Err(e) = saved {
-            tracing::warn!("Failed to save discord notify config: {}", e);
-        }
+        crate::config::GlobalConfig::load()
+            .and_then(|mut file_cfg| {
+                file_cfg.discord.get_or_insert_with(Default::default).notify = body.clone();
+                file_cfg.save().map_err(|e| e.to_string())
+            })
+            .map_err(|e| err(StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to save config.toml: {}", e)))?;
     }
-    StatusCode::NO_CONTENT
+    *state.discord_notify.write().await = body;
+    Ok(StatusCode::NO_CONTENT)
 }

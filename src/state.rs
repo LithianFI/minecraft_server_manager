@@ -46,6 +46,8 @@ pub struct InstanceState {
     pub tps: Option<f32>,
     pub cpu_pct: Option<f32>,
     pub restart_attempts: u32,
+    /// Changes with every start, so a pending auto-restart can tell it has been overtaken
+    pub run_id: u64,
     pub low_tps_streak: u32,
     pub high_ram_alerted: bool,
     pub last_deaths: HashMap<String, DeathInfo>,
@@ -234,6 +236,7 @@ pub struct AppState {
     pub log_tx: broadcast::Sender<WsEvent>,
     pub global_config: GlobalConfig,
     pub sessions: crate::auth::Sessions,
+    pub login_limiter: crate::auth::LoginLimiter,
     /// Generated player mod packs, per instance (see distribution.rs)
     pub client_packs: Mutex<HashMap<String, Arc<crate::distribution::GeneratedPack>>>,
     pub discord_notify: Arc<RwLock<DiscordNotifyConfig>>,

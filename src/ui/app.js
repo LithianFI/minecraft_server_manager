@@ -451,9 +451,9 @@ function renderDashboardPlayerPanel() {
       <span class="player-tag">${esc(p)}</span>
       ${isRunning ? `
         <span class="player-actions">
-          <button class="player-action-btn" onclick="playerAction(${JSON.stringify(running.id)},${JSON.stringify(p)},'kick')" title="Kick">✕</button>
-          <button class="player-action-btn" onclick="playerAction(${JSON.stringify(running.id)},${JSON.stringify(p)},'op')" title="Op">★</button>
-          <button class="player-action-btn" onclick="playerAction(${JSON.stringify(running.id)},${JSON.stringify(p)},'deop')" title="Deop">☆</button>
+          <button class="player-action-btn" onclick="playerAction(${jsArg(running.id)},${jsArg(p)},'kick')" title="Kick">✕</button>
+          <button class="player-action-btn" onclick="playerAction(${jsArg(running.id)},${jsArg(p)},'op')" title="Op">★</button>
+          <button class="player-action-btn" onclick="playerAction(${jsArg(running.id)},${jsArg(p)},'deop')" title="Deop">☆</button>
         </span>` : ''}
     </span>`).join('')
 }
@@ -468,9 +468,9 @@ function refreshPlayerBar(inst) {
       <span class="player-tag">${esc(p)}</span>
       ${isRunning ? `
         <span class="player-actions">
-          <button class="player-action-btn" onclick="playerAction(${JSON.stringify(inst.id)},${JSON.stringify(p)},'kick')" title="Kick">✕</button>
-          <button class="player-action-btn" onclick="playerAction(${JSON.stringify(inst.id)},${JSON.stringify(p)},'op')" title="Op">★</button>
-          <button class="player-action-btn" onclick="playerAction(${JSON.stringify(inst.id)},${JSON.stringify(p)},'deop')" title="Deop">☆</button>
+          <button class="player-action-btn" onclick="playerAction(${jsArg(inst.id)},${jsArg(p)},'kick')" title="Kick">✕</button>
+          <button class="player-action-btn" onclick="playerAction(${jsArg(inst.id)},${jsArg(p)},'op')" title="Op">★</button>
+          <button class="player-action-btn" onclick="playerAction(${jsArg(inst.id)},${jsArg(p)},'deop')" title="Deop">☆</button>
         </span>` : ''}
     </span>`).join('')
 }
@@ -3791,9 +3791,9 @@ function renderSchedules(list) {
       <span class="schedule-item-interval">every ${fmtInterval(s.interval_secs)}</span>
       <label class="schedule-item-toggle" title="Enable/disable">
         <input type="checkbox" ${s.enabled ? 'checked' : ''}
-          onchange="toggleSchedule(${JSON.stringify(s.name)}, this.checked, ${s.interval_secs}, ${JSON.stringify(s.command)})">
+          onchange="toggleSchedule(${jsArg(s.name)}, this.checked, ${s.interval_secs}, ${jsArg(s.command)})">
       </label>
-      <button class="schedule-item-del" onclick="deleteSchedule(${JSON.stringify(s.name)})" title="Delete">✕</button>
+      <button class="schedule-item-del" onclick="deleteSchedule(${jsArg(s.name)})" title="Delete">✕</button>
     </div>`).join('')
 }
 
@@ -3936,6 +3936,11 @@ function fmtTime(ts) {
 
 function esc(str) {
   return String(str).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')
+}
+
+// A string as a JavaScript argument inside a double-quoted onclick="…" attribute
+function jsArg(str) {
+  return esc(JSON.stringify(str))
 }
 
 function slugify(s) {

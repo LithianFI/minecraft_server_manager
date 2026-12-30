@@ -100,12 +100,21 @@ Without a password, anyone who can reach the dashboard can control your servers 
 ```toml
 [web]
 password  = "a long random password"
-api_token = "another long random string"   # optional, read-only — for Homepage or scripts
+api_token = "another long random string"   # optional — for the Homepage widget
 ```
 
-The dashboard then shows a login page; sessions last 30 days (or until MSM restarts). The `api_token` is sent as `Authorization: Bearer <token>` and only allows reading (GET requests), so it can't start, stop or change anything.
+The dashboard then shows a login page; sessions last 30 days (or until MSM restarts). After 10 wrong passwords, an address has to wait 15 minutes. The `api_token` is sent as `Authorization: Bearer <token>` and only gives access to `GET /api/homepage`.
 
 Requests that change something are always refused when a browser marks them as coming from another website, so other pages you visit can't drive MSM through your browser — with or without a password.
+
+Without a password, the dashboard only opens at IP addresses and local names (`sol`, `sol.lan`, `sol.local`), because other sites could otherwise reach it through a domain of their own. If you open it at another host name, set a password or list the name:
+
+```toml
+[web]
+allowed_hosts = ["sol.your-tailnet.ts.net"]
+```
+
+**Remote access:** use a VPN such as WireGuard or Tailscale rather than forwarding the dashboard's port. Anyone who gets into the dashboard can run programs on the machine, and MSM itself doesn't serve https.
 
 ### Environment variables
 
@@ -118,6 +127,7 @@ Every secret and the port can also be set through environment variables, which o
 | `MSM_API_TOKEN` | `[web] api_token` |
 | `MSM_PUBLIC_URL` | `[web] public_url` |
 | `MSM_PACK_PORT` | `[web] pack_port` |
+| `MSM_ALLOWED_HOSTS` | `[web] allowed_hosts` (comma-separated) |
 | `MSM_DISCORD_TOKEN` | `[discord] token` |
 | `MSM_DISCORD_GUILD_ID` | `[discord] guild_id` |
 | `MSM_DISCORD_CHANNEL_ID` | `[discord] channel_id` |
@@ -176,7 +186,7 @@ auto_restart  = true
 max_attempts  = 3
 delay_secs    = 10
 warning_secs  = 300
-# schedule    = "0 4 * * *"   # restart daily at 04:00 (cron, 5 or 6 fields)
+# schedule    = "0 4 * * *"   # restart daily at 04:00 local time (cron, 5 or 6 fields)
 ```
 
 ## Running
@@ -244,7 +254,7 @@ MSM exposes `GET /api/homepage` for [Homepage](https://gethomepage.dev)'s `custo
 }
 ```
 
-`status` is `starting`, `running`, `stopping` or `offline`; the other active-server fields are `null` when nothing is running. If you set a [dashboard password](#dashboard-password), give Homepage the read-only `api_token`.
+`status` is `starting`, `running`, `stopping` or `offline`; the other active-server fields are `null` when nothing is running. If you set a [dashboard password](#dashboard-password), give Homepage the `api_token`.
 
 **Docker labels:** the included `docker-compose.yml` already carries Homepage labels. If Homepage has [Docker discovery](https://gethomepage.dev/configs/docker/) enabled and shares a Docker network with MSM, the service appears automatically. Adjust `homepage.href` to the URL you open the dashboard at.
 

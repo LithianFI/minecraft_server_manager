@@ -5,7 +5,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{Local, Utc};
 use cron::Schedule;
 use serde::{Deserialize, Serialize};
 
@@ -182,7 +182,7 @@ async fn create_backup(state: &AppState, instance_id: &str, update_label: Option
     }
 
     let archived = tokio::task::spawn_blocking(move || {
-        create_tar_zst(&server_clone, &output_clone, world_only, &manifest)
+        write_then_rename(&output_clone, |partial| create_tar_zst(&server_clone, partial, world_only, &manifest))
     })
     .await;
 
@@ -283,6 +283,32 @@ fn is_world_dir(name: &str, level: &str) -> bool {
     name == level || name.starts_with(&format!("{}_", level)) || name.starts_with("world")
 }
 
+const PARTIAL_SUFFIX: &str = ".partial";
+
+/// Runs `write` on a temporary name and renames the result to `output` when it succeeds, so an
+/// incomplete archive is never listed as a backup or counted by the retention.
+fn write_then_rename(output: &Path, write: impl FnOnce(&Path) -> Result<u64, String>) -> Result<u64, String> {
+    let mut partial = output.as_os_str().to_owned();
+    partial.push(PARTIAL_SUFFIX);
+    let partial = PathBuf::from(partial);
+    write(&partial)
+        .and_then(|size| fs::rename(&partial, output).map(|_| size).map_err(|e| e.to_string()))
+        .inspect_err(|_| {
+            let _ = fs::remove_file(&partial);
+        })
+}
+
+/// Removes archives left unfinished when MSM was killed during a backup.
+fn remove_partial_archives(backups_root: &Path) {
+    let Ok(instances) = fs::read_dir(backups_root) else { return };
+    let files = instances.flatten().filter_map(|dir| fs::read_dir(dir.path()).ok()).flatten().flatten();
+    for file in files.filter(|f| f.file_name().to_string_lossy().ends_with(PARTIAL_SUFFIX)) {
+        if let Err(e) = fs::remove_file(file.path()) {
+            tracing::warn!("Failed to remove unfinished backup {}: {}", file.path().display(), e);
+        }
+    }
+}
+
 fn create_tar_zst(source: &Path, output: &Path, world_only: bool, manifest: &[u8]) -> Result<u64, String> {
     let out_file =
         File::create(output).map_err(|e| format!("Failed to create backup file: {}", e))?;
@@ -368,10 +394,14 @@ pub async fn copy_backup(src_instance: &str, filename: &str, dst_instance: &str)
     tokio::fs::create_dir_all(&dst_dir)
         .await
         .map_err(|e| format!("Failed to create backup dir: {}", e))?;
-    tokio::fs::copy(&src, dst_dir.join(filename))
-        .await
-        .map_err(|e| format!("Failed to copy backup: {}", e))?;
-    Ok(())
+    let dst = dst_dir.join(filename);
+    tokio::task::spawn_blocking(move || {
+        write_then_rename(&dst, |partial| fs::copy(&src, partial).map_err(|e| e.to_string()))
+    })
+    .await
+    .map_err(|e| format!("Copy task panicked: {}", e))?
+    .map(|_| ())
+    .map_err(|e| format!("Failed to copy backup: {}", e))
 }
 
 /// Keeps the newest `keep_count` regular backups and the newest [`KEEP_PINNED`] pinned ones;
@@ -410,6 +440,7 @@ pub async fn restore_backup(
         return Err("Invalid backup filename".to_string());
     }
 
+    crate::instance::cancel_pending_restart(state, instance_id).await;
     let server_path = {
         let instances = state.instances.read().await;
         let inst = instances
@@ -587,6 +618,8 @@ fn normalize_cron(schedule: &str) -> String {
 }
 
 pub fn start_schedulers(state: Arc<AppState>) {
+    // Before the scheduler starts, so no backup can be in progress
+    remove_partial_archives(&data_dir().join("backups"));
     tokio::spawn(run_backup_scheduler(state));
 }
 
@@ -595,11 +628,12 @@ pub fn start_schedulers(state: Arc<AppState>) {
 async fn run_backup_scheduler(state: Arc<AppState>) {
     // Parsed schedules, so an invalid one is only warned about once
     let mut parsed: HashMap<String, Option<Schedule>> = HashMap::new();
-    let mut last_check = Utc::now();
+    // Schedules are in the computer's local time
+    let mut last_check = Local::now();
 
     loop {
         tokio::time::sleep(Duration::from_secs(30)).await;
-        let now = Utc::now();
+        let now = Local::now();
 
         let configured: Vec<(String, String, bool)> = {
             let instances = state.instances.read().await;
@@ -721,6 +755,26 @@ mod tests {
         assert_eq!(snapshot(&s), before, "server directory should match the backup exactly");
         assert!(!s.join(STAGING_DIR).exists() && !s.join(PREVIOUS_DIR).exists());
         assert!(!s.join(".msm").exists(), "manifest must not be extracted into the server");
+    }
+
+    #[test]
+    fn failed_archive_leaves_nothing_behind() {
+        let dir = temp_dir("partial");
+        let output = dir.join("b.tar.zst");
+        let failed = write_then_rename(&output, |partial| {
+            fs::write(partial, "half an archive").unwrap();
+            Err("disk full".to_string())
+        });
+        assert!(failed.is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+
+        write_then_rename(&output, |partial| fs::write(partial, "x").map(|_| 1).map_err(|e| e.to_string())).unwrap();
+        assert!(output.exists());
+
+        write(&dir.join("a/c.tar.zst.partial"), "left by a crash");
+        write(&dir.join("a/c.tar.zst"), "good");
+        remove_partial_archives(&dir);
+        assert_eq!(snapshot(&dir.join("a")).into_keys().collect::<Vec<_>>(), ["c.tar.zst"]);
     }
 
     #[test]

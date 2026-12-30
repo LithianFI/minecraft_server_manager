@@ -320,6 +320,7 @@ pub async fn update_server_version(
     };
 
     // Validate: must be stopped
+    crate::instance::cancel_pending_restart(&state, &instance_id).await;
     let (server_path, instance_dir, loader, old_mc, old_loader_version) = {
         let instances = state.instances.read().await;
         let inst = match instances.get(&instance_id) {
@@ -434,9 +435,9 @@ pub async fn update_server_version(
                 inst.config.server.java_path = java_path;
             }
 
-            if let Ok(toml_str) = toml::to_string_pretty(&inst.config) {
-                let toml_path = instance_dir.join("msm.toml");
-                let _ = std::fs::write(toml_path, toml_str);
+            if let Err(e) = inst.config.save(&instance_dir) {
+                send_fail(e);
+                return;
             }
         }
     }

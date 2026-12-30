@@ -25,9 +25,12 @@ pub async fn wait_until_stopped(state: &AppState, instance_id: &str) -> bool {
     .is_ok()
 }
 
-pub async fn start_instance(state: Arc<AppState>, instance_id: &str) -> Result<(), String> {
-    {
-        let instances = state.instances.read().await;
+/// Marks the instance as starting and returns the new run's ID. The check that nothing else is
+/// up and the status change happen under one lock, so two starts can't both go ahead.
+/// `after_run` limits an auto-restart to the crashed run it belongs to.
+async fn claim_start(state: &AppState, instance_id: &str, after_run: Option<u64>) -> Result<u64, String> {
+    let run_id = {
+        let mut instances = state.instances.write().await;
         for inst in instances.values() {
             if inst.status == InstanceStatus::Stopping {
                 return Err(format!(
@@ -42,31 +45,58 @@ pub async fn start_instance(state: Arc<AppState>, instance_id: &str) -> Result<(
                 ));
             }
         }
-    }
+        let inst = instances
+            .get_mut(instance_id)
+            .ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
+        if after_run.is_some_and(|run| run != inst.run_id) {
+            return Err("it was started or changed in the meantime".to_string());
+        }
+        inst.run_id += 1;
+        inst.status = InstanceStatus::Starting;
+        inst.started_at = Some(chrono::Utc::now());
+        inst.players.clear();
+        inst.log_buffer.clear();
+        inst.run_id
+    };
+    let _ = state.log_tx.send(WsEvent::StateChanged {
+        instance_id: instance_id.to_string(),
+        status: InstanceStatus::Starting,
+    });
+    Ok(run_id)
+}
 
-    let (instance_dir, server_path, java_opts, java_path) = {
+/// Stops a crashed instance's pending auto-restart from firing. Call before changing its files,
+/// which is allowed while crashed.
+pub async fn cancel_pending_restart(state: &AppState, instance_id: &str) {
+    if let Some(inst) = state.instances.write().await.get_mut(instance_id)
+        && inst.status == InstanceStatus::Crashed
+    {
+        inst.run_id += 1;
+    }
+}
+
+pub async fn start_instance(state: Arc<AppState>, instance_id: &str) -> Result<(), String> {
+    let run_id = claim_start(&state, instance_id, None).await?;
+    let (server_path, java_opts, java_path) = {
         let instances = state.instances.read().await;
         let inst = instances
             .get(instance_id)
             .ok_or_else(|| format!("Instance '{}' not found", instance_id))?;
         (
-            inst.instance_dir.clone(),
             inst.config.server.path.clone(),
             inst.config.server.java_opts.clone(),
             inst.config.server.java_path.clone(),
         )
     };
 
-    ensure_eula(&server_path).await?;
-
-    set_status(&state, instance_id, InstanceStatus::Starting).await;
+    if let Err(e) = ensure_eula(&server_path).await {
+        set_status(&state, instance_id, InstanceStatus::Stopped).await;
+        return Err(e);
+    }
 
     {
         let mut instances = state.instances.write().await;
         if let Some(inst) = instances.get_mut(instance_id) {
-            inst.started_at = Some(chrono::Utc::now());
-            inst.players.clear();
-            inst.log_buffer.clear();
             if inst.last_crash.take().is_some() {
                 let _ = state.log_tx.send(WsEvent::CrashCleared { instance_id: instance_id.to_string() });
             }
@@ -74,10 +104,9 @@ pub async fn start_instance(state: Arc<AppState>, instance_id: &str) -> Result<(
     }
 
     let id = instance_id.to_string();
-    tokio::spawn(run_with_restart(state.clone(), id, server_path, java_opts, java_path));
+    tokio::spawn(run_with_restart(state.clone(), id, server_path, java_opts, java_path, run_id));
 
     tracing::info!("Starting instance '{}'", instance_id);
-    let _ = instance_dir;
     Ok(())
 }
 
@@ -89,6 +118,7 @@ async fn run_with_restart(
     server_path: PathBuf,
     java_opts: Option<String>,
     java_path: Option<String>,
+    mut run_id: u64,
 ) {
     loop {
         let (stdin_tx, stdin_rx) = mpsc::unbounded_channel();
@@ -145,15 +175,13 @@ async fn run_with_restart(
         tokio::time::sleep(Duration::from_secs(delay_secs)).await;
 
         // Re-prepare state for the next run
-        set_status(&state, &instance_id, InstanceStatus::Starting).await;
-        {
-            let mut instances = state.instances.write().await;
-            if let Some(inst) = instances.get_mut(&instance_id) {
-                inst.started_at = Some(chrono::Utc::now());
-                inst.players.clear();
-                inst.log_buffer.clear();
+        run_id = match claim_start(&state, &instance_id, Some(run_id)).await {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::info!("Auto-restart of '{}' skipped: {}", instance_id, e);
+                break;
             }
-        }
+        };
         let _ = ensure_eula(&server_path).await;
     }
 }
@@ -210,8 +238,8 @@ async fn run_instance_task(
     let state_out = state.clone();
     let id_out = instance_id.clone();
     let stdout_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stdout);
+        while let Some(line) = next_line_lossy(&mut reader).await {
             process_log_line(&state_out, &id_out, &line).await;
         }
     });
@@ -219,8 +247,8 @@ async fn run_instance_task(
     let state_err = state.clone();
     let id_err = instance_id.clone();
     let stderr_task = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut reader = BufReader::new(stderr);
+        while let Some(line) = next_line_lossy(&mut reader).await {
             process_log_line(&state_err, &id_err, &line).await;
         }
     });
@@ -310,6 +338,16 @@ async fn run_instance_task(
     state.metrics_db.record_event(&instance_id, chrono::Utc::now().timestamp(), exit_event);
 
     tracing::info!("Instance '{}' exited with status {:?}", instance_id, final_status);
+}
+
+/// Next console line, or `None` at the end. Invalid UTF-8 is replaced rather than treated as an
+/// error: if reading stopped, the server's output pipe would close and take the server down.
+async fn next_line_lossy(reader: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> Option<String> {
+    let mut bytes = Vec::new();
+    match reader.read_until(b'\n', &mut bytes).await {
+        Ok(0) | Err(_) => None,
+        Ok(_) => Some(String::from_utf8_lossy(&bytes).trim_end_matches(['\r', '\n']).to_string()),
+    }
 }
 
 async fn process_log_line(state: &AppState, instance_id: &str, line: &str) {
@@ -655,4 +693,109 @@ async fn ensure_eula(server_path: &PathBuf) -> Result<(), String> {
             .map_err(|e| format!("Failed to write eula.txt: {}", e))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{InstanceConfig, RestartConfig};
+    use std::path::Path;
+
+    /// A temporary server whose run.sh is `script`, with auto-restart after one second.
+    fn server(name: &str, script: &str) -> (Arc<AppState>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("msm-instance-test-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("run.sh"), format!("echo x >> starts\n{script}")).unwrap();
+
+        let mut config: InstanceConfig = toml::from_str(&format!(
+            "[instance]\nname='a'\nminecraft_version='1.21.1'\nport=25565\n[server]\npath='{}'\n", dir.display()
+        )).unwrap();
+        config.restart = Some(RestartConfig { auto_restart: true, max_attempts: 3, delay_secs: 1, ..Default::default() });
+        let inst = crate::state::InstanceState {
+            id: "a".into(), instance_dir: dir.clone(), config, status: InstanceStatus::Stopped,
+            players: Default::default(), started_at: None, log_buffer: Default::default(), ram_mb: None,
+            tps: None, cpu_pct: None, restart_attempts: 0, run_id: 0, low_tps_streak: 0,
+            high_ram_alerted: false, last_deaths: Default::default(), last_crash: None, test_starting: false,
+        };
+        let state = Arc::new(AppState {
+            instances: tokio::sync::RwLock::new([("a".to_string(), inst)].into()),
+            processes: Default::default(),
+            log_tx: tokio::sync::broadcast::channel(64).0,
+            global_config: Default::default(),
+            sessions: Default::default(),
+            login_limiter: Default::default(),
+            client_packs: Default::default(),
+            discord_notify: Default::default(),
+            http_client: reqwest::Client::new(),
+            metrics_db: crate::metrics_db::MetricsDb::open_memory(),
+        });
+        (state, dir)
+    }
+
+    fn starts(dir: &Path) -> usize {
+        std::fs::read_to_string(dir.join("starts")).unwrap_or_default().lines().count()
+    }
+
+    async fn wait_for(state: &AppState, status: InstanceStatus) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state.instances.read().await["a"].status != status {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("status not reached in time");
+    }
+
+    const RUNS_UNTIL_STOPPED: &str = "echo 'Done (1s)! For help, type \"help\"'\nwhile read l; do [ \"$l\" = stop ] && exit 0; done\n";
+
+    #[tokio::test]
+    async fn parallel_starts_launch_one_server() {
+        let (state, dir) = server("parallel", RUNS_UNTIL_STOPPED);
+        let results = futures_util::future::join_all((0..20).map(|_| {
+            let state = state.clone();
+            tokio::spawn(async move { start_instance(state, "a").await.is_ok() })
+        })).await;
+        assert_eq!(results.into_iter().filter(|r| *r.as_ref().unwrap()).count(), 1);
+        wait_for(&state, InstanceStatus::Running).await;
+        assert_eq!(starts(&dir), 1);
+        stop_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Stopped).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn manual_start_replaces_pending_auto_restart() {
+        let (state, dir) = server("manual", &format!("[ -e ok ] || exit 1\n{RUNS_UNTIL_STOPPED}"));
+        start_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Crashed).await;
+        std::fs::write(dir.join("ok"), "").unwrap();
+        start_instance(state.clone(), "a").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(starts(&dir), 2, "the crashed run and the manual start");
+        stop_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Stopped).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_restart_works_and_can_be_cancelled() {
+        let (state, dir) = server("auto", "exit 1\n");
+        start_instance(state.clone(), "a").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(starts(&dir), 2, "restarted once by itself");
+        wait_for(&state, InstanceStatus::Crashed).await;
+        cancel_pending_restart(&state, "a").await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(starts(&dir), 2, "no restart after cancelling");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reads_past_invalid_utf8() {
+        let mut reader = BufReader::new(&b"one\r\nbad \xe4 byte\n\nlast"[..]);
+        let mut lines = Vec::new();
+        while let Some(line) = next_line_lossy(&mut reader).await {
+            lines.push(line);
+        }
+        assert_eq!(lines, ["one", "bad \u{fffd} byte", "", "last"]);
+    }
 }

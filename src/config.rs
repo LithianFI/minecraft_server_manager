@@ -65,7 +65,7 @@ pub struct WebConfig {
     /// Dashboard password; when unset the dashboard is open to anyone who can reach it
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
-    /// Read-only token for GET requests (e.g. Homepage), sent as `Authorization: Bearer <token>`
+    /// Token for the Homepage widget (`GET /api/homepage` only), sent as `Authorization: Bearer <token>`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_token: Option<String>,
     /// Address players use to reach MSM from the internet, e.g. "https://mc.example.com:8081";
@@ -76,6 +76,10 @@ pub struct WebConfig {
     /// so it can be exposed to the internet without the dashboard
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pack_port: Option<u16>,
+    /// Extra host names the dashboard may be opened at while no password is set
+    /// (see `auth::is_trusted_host`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -192,6 +196,13 @@ mod tests {
         assert_eq!(web.port, Some(7331));
         assert_eq!(web.password.as_deref(), Some("from-env"));
         assert_eq!(web.api_token.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn allowed_hosts_from_env() {
+        let mut cfg = GlobalConfig::default();
+        cfg.apply_env(env(&[("MSM_ALLOWED_HOSTS", "mc.example.com, sol.tail1.ts.net,")])).unwrap();
+        assert_eq!(cfg.web.unwrap().allowed_hosts, ["mc.example.com", "sol.tail1.ts.net"]);
     }
 
     #[test]
@@ -315,6 +326,14 @@ pub struct ServerConfig {
     pub java_path: Option<String>,
 }
 
+impl InstanceConfig {
+    /// Writes the config to `<instance_dir>/msm.toml`.
+    pub fn save(&self, instance_dir: &std::path::Path) -> Result<(), String> {
+        let content = toml::to_string_pretty(self).map_err(|e| format!("Failed to serialize config: {}", e))?;
+        std::fs::write(instance_dir.join("msm.toml"), content).map_err(|e| format!("Failed to save msm.toml: {}", e))
+    }
+}
+
 const XMX_FLAG: &str = "-Xmx";
 const BYTES_PER_MB: u64 = 1024 * 1024;
 
@@ -394,7 +413,7 @@ pub struct BackupConfig {
     pub world_only: bool,
 }
 
-/// Used when backups are enabled without a schedule — daily at 3am
+/// Used when backups are enabled without a schedule — daily at 3am local time
 pub const DEFAULT_BACKUP_SCHEDULE: &str = "0 3 * * *";
 
 impl BackupConfig {
@@ -442,6 +461,9 @@ impl GlobalConfig {
         if let Some(v) = var("MSM_WEB_PASSWORD") { web.password = Some(v); }
         if let Some(v) = var("MSM_API_TOKEN") { web.api_token = Some(v); }
         if let Some(v) = var("MSM_PUBLIC_URL") { web.public_url = Some(v); }
+        if let Some(v) = var("MSM_ALLOWED_HOSTS") {
+            web.allowed_hosts = v.split(',').map(|h| h.trim().to_string()).filter(|h| !h.is_empty()).collect();
+        }
         if let Some(port) = number("MSM_PACK_PORT")? {
             web.pack_port = Some(u16::try_from(port).map_err(|_| format!("MSM_PACK_PORT out of range: {}", port))?);
         }
@@ -560,6 +582,7 @@ pub async fn load_instance_dir(path: &std::path::Path) -> Option<(String, crate:
             ram_mb: None,
             tps: None,
             restart_attempts: 0,
+            run_id: 0,
             cpu_pct: None,
             low_tps_streak: 0,
             high_ram_alerted: false,

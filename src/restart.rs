@@ -2,7 +2,7 @@ use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::Local;
 use cron::Schedule;
 
 use crate::instance;
@@ -49,8 +49,9 @@ async fn run_restart_scheduler(
         }
     };
 
-    for next in schedule.upcoming(Utc) {
-        let now = Utc::now();
+    // In the computer's local time
+    for next in schedule.upcoming(Local) {
+        let now = Local::now();
         let until_restart = (next - now).to_std().unwrap_or(Duration::ZERO);
 
         // Sleep until warning_secs before restart (or immediately if already past that point)
