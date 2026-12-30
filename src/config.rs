@@ -109,7 +109,7 @@ pub struct DistributionConfig {
     pub mods: std::collections::BTreeMap<String, bool>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct AlertConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -121,6 +121,18 @@ pub struct AlertConfig {
     pub ram_pct_max: u32,
     #[serde(default)]
     pub max_ram_mb: u64,
+}
+
+impl Default for AlertConfig {
+    fn default() -> Self {
+        AlertConfig {
+            enabled: false,
+            tps_min: default_tps_min(),
+            tps_consecutive: default_tps_consecutive(),
+            ram_pct_max: default_ram_pct_max(),
+            max_ram_mb: 0,
+        }
+    }
 }
 
 fn default_tps_min() -> f32 { 15.0 }
@@ -285,7 +297,7 @@ mod tests {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct RestartConfig {
     #[serde(default)]
     pub auto_restart: bool,
@@ -296,6 +308,18 @@ pub struct RestartConfig {
     pub schedule: Option<String>,
     #[serde(default = "default_warning_secs")]
     pub warning_secs: u64,
+}
+
+impl Default for RestartConfig {
+    fn default() -> Self {
+        RestartConfig {
+            auto_restart: false,
+            max_attempts: default_max_attempts(),
+            delay_secs: default_delay_secs(),
+            schedule: None,
+            warning_secs: default_warning_secs(),
+        }
+    }
 }
 
 fn default_max_attempts() -> u32 { 3 }

@@ -4,7 +4,8 @@ const logs       = new Map()   // id → [{line, timestamp}]
 const backups    = new Map()   // id → [BackupInfo]
 const modsData       = new Map()   // id → { mods: [], updates: null }
 const datapacksData  = new Map()   // id → { datapacks: [], updates: null }
-let   detailId   = null
+let   detailId   = null        // the server on screen
+let   _opensNewServer = false  // a modpack import was started here; show its server once added
 let   logPinned  = true
 let   logFilter  = 'all'
 let   logSearch  = ''
@@ -50,8 +51,10 @@ function handleEvent(ev) {
     case 'init':
       instances.clear()
       ev.instances.forEach(i => instances.set(i.id, i))
-      renderDashboard()
-      if (detailId) refreshDetail(instances.get(detailId))
+      instancesReady = true
+      renderServerList()
+      refreshDetail(instances.get(detailId))
+      applyRoute()
       break
 
     case 'log_history':
@@ -73,16 +76,17 @@ function handleEvent(ev) {
       if (!inst) break
       const prevStatus = inst.status
       inst.status = ev.status
-      if (ev.status !== 'running' && ev.status !== 'starting') {
+      if (ev.status === 'starting') inst.started_at = Math.floor(Date.now() / 1000)
+      if (ev.status !== 'running') {
         inst.ram_mb  = null
         inst.tps     = null
         inst.cpu_pct = null
+        inst.players = []
       }
-      updateCard(inst)
-      if (detailId === ev.instance_id) {
-        refreshDetail(inst)
-        refreshMetricsBar(inst)
-      }
+      renderServerList()
+      // The open server's buttons depend on whether another one is running
+      refreshDetail(instances.get(detailId))
+      onPowerStatus(ev.instance_id, ev.status)
       if (ev.status === 'crashed') {
         showToast(inst.display_name, 'Server crashed', 'error')
       } else if (ev.status === 'running' && prevStatus === 'starting') {
@@ -104,8 +108,7 @@ function handleEvent(ev) {
       const inst = instances.get(ev.instance_id)
       if (!inst || inst.players.includes(ev.player)) break
       inst.players.push(ev.player)
-      updateCard(inst)
-      if (detailId === ev.instance_id) refreshPlayerBar(inst)
+      if (detailId === ev.instance_id) refreshPlayers(inst)
       else showToast(ev.player + ' joined', inst.display_name, 'info', 4000)
       break
     }
@@ -114,23 +117,26 @@ function handleEvent(ev) {
       const inst = instances.get(ev.instance_id)
       if (!inst) break
       inst.players = inst.players.filter(p => p !== ev.player)
-      updateCard(inst)
-      if (detailId === ev.instance_id) refreshPlayerBar(inst)
+      if (detailId === ev.instance_id) refreshPlayers(inst)
       else showToast(ev.player + ' left', inst.display_name, 'info', 4000)
       break
     }
 
     case 'backup_done': {
-      setBackupMsg(`Backup created (${fmtSize(ev.size_bytes)})`, 'success')
-      document.getElementById('btn-create-backup').disabled = false
-      if (ev.instance_id === detailId) loadBackups(detailId)
+      if (ev.instance_id === detailId) {
+        setBackupMsg(`Backup created (${fmtSize(ev.size_bytes)})`, 'success')
+        setBackupBusy(false)
+        loadBackups(detailId)
+      }
       showToast(instances.get(ev.instance_id)?.display_name ?? ev.instance_id, `Backup created · ${fmtSize(ev.size_bytes)}`, 'success')
       break
     }
 
     case 'backup_failed': {
-      setBackupMsg(`Backup failed: ${ev.error}`, 'error')
-      document.getElementById('btn-create-backup').disabled = false
+      if (ev.instance_id === detailId) {
+        setBackupMsg(`Backup failed: ${ev.error}`, 'error')
+        setBackupBusy(false)
+      }
       showToast(instances.get(ev.instance_id)?.display_name ?? ev.instance_id, `Backup failed: ${ev.error}`, 'error')
       break
     }
@@ -141,14 +147,12 @@ function handleEvent(ev) {
       inst.ram_mb = ev.ram_mb
       if (ev.tps != null) inst.tps = ev.tps
       if (ev.cpu_pct != null) inst.cpu_pct = ev.cpu_pct
-      updateCard(inst)
-      if (detailId === ev.instance_id) refreshMetricsBar(inst)
+      if (detailId === ev.instance_id) refreshTiles(inst)
       break
     }
 
     case 'auto_restarting': {
       const inst = instances.get(ev.instance_id)
-      if (inst) updateCard(inst)
       if (detailId === ev.instance_id) {
         const ts = Math.floor(Date.now() / 1000)
         appendLogLine(`[MSM] Auto-restarting… (attempt ${ev.attempt}/${ev.max_attempts})`, ts)
@@ -165,7 +169,6 @@ function handleEvent(ev) {
       if (inst) {
         inst.minecraft_version = ev.minecraft_version
         inst.loader_version    = ev.loader_version
-        updateCard(inst)
         if (detailId === ev.instance_id) { refreshDetail(inst); loadMods(inst.id) }
       }
       onUpdateDone(ev.instance_id)
@@ -178,7 +181,7 @@ function handleEvent(ev) {
     case 'instance_updated': {
       const inst = ev.instance
       instances.set(inst.id, inst)
-      updateCard(inst)
+      renderServerList()
       if (detailId === inst.id) refreshDetail(inst)
       break
     }
@@ -186,7 +189,9 @@ function handleEvent(ev) {
     case 'instance_added': {
       instances.set(ev.instance.id, ev.instance)
       logs.set(ev.instance.id, [])
-      renderDashboard()
+      renderServerList()
+      if (_opensNewServer) { _opensNewServer = false; navigate(ev.instance.id, 'overview') }
+      else applyRoute()
       break
     }
 
@@ -229,179 +234,383 @@ function handleEvent(ev) {
 }
 
 // ─── Navigation ───────────────────────────────────────────────────────────────
-function showDetail(id) {
-  const inst = instances.get(id)
-  if (!inst) return
+// The address is #/<server>/<page>[/<section>], so back, forward and refresh all work.
+const PAGES            = ['overview', 'console', 'players', 'content', 'backups', 'settings']
+const CONTENT_SECTIONS = ['mods', 'datapacks', 'files']
+const PHONE_LAYOUT     = matchMedia('(max-width: 820px)')
+
+let currentPage    = null
+let currentSection = 'mods'   // open section of the Content page
+let instancesReady = false    // the first list of servers has arrived
+
+function pageHash(id, page, section) {
+  return `#/${encodeURIComponent(id)}/${page}${page === 'content' ? '/' + section : ''}`
+}
+
+function navigate(id, page = currentPage ?? 'overview', section = currentSection) {
+  const hash = pageHash(id, page, section)
+  if (location.hash === hash) applyRoute()
+  else location.hash = hash
+}
+
+function goPage(page, section) {
+  if (detailId) navigate(detailId, page, section)
+}
+
+function parseRoute() {
+  const [id, page, section] = location.hash.replace(/^#\/?/, '').split('/').map(part => {
+    try { return decodeURIComponent(part) } catch { return '' }
+  })
+  return {
+    id:      instances.has(id) ? id : defaultServerId(),
+    page:    PAGES.includes(page) ? page : 'overview',
+    section: CONTENT_SECTIONS.includes(section) ? section : currentSection,
+  }
+}
+
+function defaultServerId() {
+  const last = localStorage.getItem('last_server')
+  return (activeInstance() ?? instances.get(last) ?? sortedInstances()[0])?.id ?? null
+}
+
+async function applyRoute() {
+  if (!instancesReady) return
+  document.getElementById('empty-state').classList.toggle('hidden', instances.size > 0)
+  document.getElementById('view-server').classList.toggle('hidden', instances.size === 0)
+  if (instances.size === 0) { detailId = null; currentPage = null; return }
+
+  let route = parseRoute()
+  const isSameSection = route.page !== 'content' || route.section === currentSection
+  if (route.id === detailId && route.page === currentPage && isSameSection) return
+
+  if (hasUnsavedEdits(route)) {
+    // Stay put, address included, until the user has decided
+    history.replaceState(null, '', pageHash(detailId, currentPage, currentSection))
+    if (!await confirmDiscardEdits()) return
+    clearUnsavedEdits()
+  }
+  history.replaceState(null, '', pageHash(route.id, route.page, route.section))
+  if (route.id !== detailId) selectServer(route.id)
+  showPage(route.page, route.section)
+}
+
+function hasUnsavedEdits(route) {
+  const leavesServer = route.id !== detailId
+  return (settingsAreDirty() && (leavesServer || route.page !== 'settings')) || (filesDirty() && leavesServer)
+}
+
+function confirmDiscardEdits() {
+  return askConfirm({
+    title: 'Discard unsaved changes?',
+    body: settingsAreDirty() ? 'Your changes to the settings haven\'t been saved.' : `Your changes to ${_filesPath} haven't been saved.`,
+    action: 'Discard',
+    isDanger: true,
+  })
+}
+
+function clearUnsavedEdits() {
+  clearSettingsDirty()
+  if (_filesPath !== null) showFile(null, '')
+}
+
+function selectServer(id) {
   detailId = id
+  localStorage.setItem('last_server', id)
   logPinned = true
   logFilter = 'all'
   logSearch = ''
   logRegex  = false
-  const searchEl = document.getElementById('log-search')
-  if (searchEl) searchEl.value = ''
-  const regexBtn = document.getElementById('btn-regex')
-  if (regexBtn) regexBtn.classList.remove('active')
+  document.getElementById('log-search').value = ''
+  document.getElementById('mod-search').value = ''
+  document.getElementById('btn-regex').classList.remove('active')
   document.querySelectorAll('.log-filter-btn').forEach(b => b.classList.toggle('active', b.dataset.level === 'all'))
-  document.getElementById('view-dashboard').classList.add('hidden')
-  document.getElementById('view-detail').classList.remove('hidden')
-  refreshDetail(inst)
-  switchTab('logs')
+  for (const msgId of ['mods-status-msg', 'datapacks-status-msg', 'backup-status-msg', 'players-msg']) {
+    document.getElementById(msgId).classList.add('hidden')
+  }
+  setBackupBusy(false)
+  renderServerList()
+  refreshDetail(instances.get(id))
   renderLogs()
+  renderBackups()
   loadBackups(id)
+  fetchBackupConfig(id)
   loadMods(id)
   loadDatapacks(id)
+  loadPlayerData(id)
 }
 
-function showDashboard() {
-  detailId = null
-  document.getElementById('view-detail').classList.add('hidden')
-  document.getElementById('view-dashboard').classList.remove('hidden')
+function showPage(page, section) {
+  currentPage = page
+  if (page === 'content') currentSection = section
+  const panel = { console: 'logs', content: currentSection }[page] ?? page
+  document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('hidden', p.id !== 'tab-' + panel))
+  document.querySelectorAll('[data-page]').forEach(b => {
+    const isCurrent = b.dataset.page.split(' ').includes(page)
+    b.classList.toggle('active', isCurrent)
+    if (isCurrent) b.setAttribute('aria-current', 'page')
+    else b.removeAttribute('aria-current')
+  })
+  document.getElementById('content-seg').classList.toggle('hidden', page !== 'content')
+  document.querySelectorAll('[data-sub]').forEach(b => b.classList.toggle('active', b.dataset.sub === currentSection))
+
+  if (panel === 'overview')  loadStats(detailId)
+  if (panel === 'logs')      renderLogs()   // scrolling to the end needs a visible log
+  if (panel === 'players')   loadPlayerData(detailId)
+  if (panel === 'backups')   renderBackups()
+  if (panel === 'mods')      renderMods()
+  if (panel === 'datapacks') renderDatapacks()
+  if (panel === 'files')     openFilesTab(detailId)
+  if (panel === 'settings')  { showSettingsGroup(_settingsGroup); loadSettings(detailId) }
 }
 
-// ─── Dashboard ────────────────────────────────────────────────────────────────
-function renderDashboard() {
-  const arr     = [...instances.values()].sort((a, b) => a.display_name.localeCompare(b.display_name))
-  const running = arr.find(i => i.status === 'running' || i.status === 'starting')
-  const grid    = document.getElementById('instances-grid')
-  const empty   = document.getElementById('empty-state')
-  const badge   = document.getElementById('running-badge')
+window.addEventListener('hashchange', applyRoute)
 
-  // Running instance indicator in header
-  if (running) {
-    document.getElementById('running-name').textContent = running.display_name
-    badge.classList.remove('hidden')
-  } else {
-    badge.classList.add('hidden')
-  }
-
-  if (arr.length === 0) {
-    grid.innerHTML = ''
-    empty.classList.remove('hidden')
-    renderDashboardPlayerPanel()
-    return
-  }
-  empty.classList.add('hidden')
-  grid.innerHTML = arr.map(i => cardHTML(i, running)).join('')
-  renderDashboardPlayerPanel()
+// ─── Dialogs and menus ────────────────────────────────────────────────────────
+function icon(name) {
+  return `<svg class="icon" aria-hidden="true"><use href="#i-${name}"/></svg>`
 }
 
-// Targeted card update — avoids re-rendering the full grid on every event
-function updateCard(inst) {
-  const el = document.getElementById('card-' + inst.id)
-  if (!el) { renderDashboard(); return }
-
-  el.className = 'card card-' + inst.status
-  el.querySelector('.badge').className = 'badge badge-' + inst.status
-  el.querySelector('.badge').textContent = statusLabel(inst.status)
-  el.querySelector('.card-mid').innerHTML = cardMidHTML(inst)
-
-  // Every card's buttons depend on whether some server is running (Start vs Switch To)
-  const anyRunning = [...instances.values()].find(i => i.status === 'running' || i.status === 'starting')
-  for (const other of instances.values()) {
-    const actions = document.getElementById('card-' + other.id)?.querySelector('.card-actions')
-    if (actions) actions.innerHTML = cardActionsHTML(other, anyRunning)
-  }
-
-  // Update header running badge
-  const runningBadge = document.getElementById('running-badge')
-  if (anyRunning) {
-    document.getElementById('running-name').textContent = anyRunning.display_name
-    runningBadge.classList.remove('hidden')
-  } else {
-    runningBadge.classList.add('hidden')
-  }
-
-  renderDashboardPlayerPanel()
+function closeOnBackdropClick(dialog) {
+  dialog.addEventListener('click', e => {
+    const box = dialog.getBoundingClientRect()
+    const isInside = e.clientX >= box.left && e.clientX <= box.right && e.clientY >= box.top && e.clientY <= box.bottom
+    // Keyboard clicks on a button have no position, but never target the dialog itself
+    if (e.target === dialog && !isInside) dialog.close()
+  })
 }
 
-function cardHTML(inst, running) {
-  return `<div id="card-${inst.id}" class="card card-${inst.status}" onclick="showDetail('${inst.id}')">
-    <div class="card-top">
-      <div class="card-name-row">
-        <span class="card-name">${esc(inst.display_name)}</span>
-        <span class="badge badge-${inst.status}">${statusLabel(inst.status)}</span>
-      </div>
-      <span class="card-ver">${esc(inst.minecraft_version)}</span>
-    </div>
-    <div class="card-mid">${cardMidHTML(inst)}</div>
-    <div id="card-error-${inst.id}" class="card-error hidden"></div>
-    <div class="card-actions" onclick="event.stopPropagation()">${cardActionsHTML(inst, running)}</div>
-  </div>`
+window.addEventListener('DOMContentLoaded', () => document.querySelectorAll('dialog').forEach(closeOnBackdropClick))
+
+// The other dialogs are plain overlays; Escape does the same as their close button
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape' || e.defaultPrevented || document.querySelector('dialog[open]')) return
+  const overlay = document.querySelector('.modal-backdrop:not(.hidden), .wl-drawer:not(.hidden)')
+  overlay?.querySelector('.btn-close')?.click()
+})
+
+/** Asks the user to confirm; resolves to whether they did. */
+function askConfirm({ title, body, action, isDanger = false }) {
+  const dialog = document.getElementById('confirm-dialog')
+  if (dialog.open) return Promise.resolve(false)   // one question at a time
+  const ok     = document.getElementById('confirm-ok')
+  document.getElementById('confirm-title').textContent = title
+  document.getElementById('confirm-body').textContent  = body
+  ok.textContent = action
+  ok.className   = isDanger ? 'btn-danger' : 'btn-primary'
+  dialog.returnValue = ''
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'ok'), { once: true })
+    dialog.showModal()
+  })
 }
 
-function cardMidHTML(inst) {
-  const running = inst.status === 'running' || inst.status === 'starting'
-  if (!running) return `<div class="card-port">:${inst.port}</div>`
-
-  const count = inst.players.length
-  const playerStr = count === 0
-    ? `<span class="card-player-count dim">No players</span>`
-    : `<span class="card-player-count">${count} player${count !== 1 ? 's' : ''}</span>`
-
-  let metricsStr = ''
-  if (inst.ram_mb != null) {
-    const ram = inst.ram_mb >= 1024 ? `${(inst.ram_mb / 1024).toFixed(1)} GB` : `${inst.ram_mb} MB`
-    const tps = inst.tps != null ? ` · <span class="card-tps ${tpsClass(inst.tps)}">${inst.tps.toFixed(1)} TPS</span>` : ''
-    metricsStr = `<span class="card-metrics">${ram} RAM${tps}</span>`
+/**
+ * Opens a menu: next to `anchor` on wide screens, at the bottom of the screen on phones.
+ * items: { label, onSelect, lead?, hint?, href?, isDanger?, isDisabled? }; `lead` is HTML.
+ */
+function openMenu(anchor, title, items) {
+  const dialog = document.getElementById('menu-dialog')
+  dialog.innerHTML = `<h2 class="menu-title">${esc(title)}</h2>`
+  for (const item of items) {
+    const el = document.createElement(item.href ? 'a' : 'button')
+    el.className = 'menu-item' + (item.isDanger ? ' danger' : '')
+    el.innerHTML = `${item.lead ?? ''}<span class="grow">${esc(item.label)}${item.hint ? `<span class="menu-hint">${esc(item.hint)}</span>` : ''}</span>`
+    if (item.href) { el.href = item.href; if (item.download) el.download = item.download; else { el.target = '_blank'; el.rel = 'noopener' } }
+    else el.disabled = !!item.isDisabled
+    el.onclick = () => { dialog.close(); item.onSelect?.() }
+    dialog.appendChild(el)
   }
+  dialog.style.cssText = ''
+  dialog.showModal()
+  if (anchor && !PHONE_LAYOUT.matches) placeMenu(dialog, anchor)
+}
 
-  const sep = metricsStr ? `<span class="card-mid-sep">·</span>` : ''
-  return `<div class="card-stats-row">${playerStr}${sep}${metricsStr}</div>`
+function placeMenu(dialog, anchor) {
+  const margin = 12
+  const at  = anchor.getBoundingClientRect()
+  const fit = (wanted, size, available) => Math.max(margin, Math.min(wanted, available - size - margin))
+  dialog.style.margin = '0'
+  dialog.style.left = fit(at.left, dialog.offsetWidth, innerWidth) + 'px'
+  dialog.style.top  = fit(at.bottom + 6, dialog.offsetHeight, innerHeight) + 'px'
+}
+
+function openServerMenu(anchor) {
+  const inst = instances.get(detailId)
+  if (!inst) return
+  // Copying or deleting a running server's files isn't safe
+  const stoppedOnly = isStopped(inst) ? {} : { isDisabled: true, hint: 'Stop the server first' }
+  openMenu(anchor, inst.display_name, [
+    { label: 'Update version', onSelect: openUpdateModal },
+    { label: 'Share mods with players', onSelect: openShareModal },
+    { label: 'Duplicate', onSelect: openDuplicateModal, ...stoppedOnly },
+    { label: 'Delete server…', onSelect: openDeleteModal, isDanger: true, ...stoppedOnly },
+  ])
+}
+
+// The sidebar has the same list on wide screens
+function openServerSwitcher() {
+  if (!PHONE_LAYOUT.matches) return
+  openMenu(null, 'Servers', [
+    ...sortedInstances().map(inst => ({
+      label: inst.display_name, hint: statusLabel(inst.status), lead: serverIconHTML(inst.id),
+      onSelect: () => navigate(inst.id),
+    })),
+    { label: 'Add server', lead: icon('plus'), onSelect: openAddServer },
+  ])
+}
+
+function openMoreMenu(anchor) {
+  const canLogOut = !document.getElementById('btn-logout').classList.contains('hidden')
+  openMenu(anchor, 'More', [
+    { label: 'Backups',            lead: icon('backup'),   onSelect: () => goPage('backups') },
+    { label: 'Settings',           lead: icon('settings'), onSelect: () => goPage('settings') },
+    { label: 'Whitelist and bans', lead: icon('shield'),   onSelect: openWhitelist },
+    { label: 'Discord',            lead: icon('bell'),     onSelect: openDiscordNotifyModal },
+    { label: 'Add server',         lead: icon('plus'),     onSelect: openAddServer },
+    ...(canLogOut ? [{ label: 'Log out', lead: icon('logout'), onSelect: logout }] : []),
+  ])
+}
+
+function openAddServer() {
+  document.getElementById('add-server-dialog').showModal()
+}
+
+function startAddServer(openForm) {
+  document.getElementById('add-server-dialog').close()
+  openForm()
+}
+
+// ─── Server list ──────────────────────────────────────────────────────────────
+function sortedInstances() {
+  return [...instances.values()].sort((a, b) => a.display_name.localeCompare(b.display_name))
+}
+
+/** The server that is up; only one can be at a time. */
+function activeInstance() {
+  return [...instances.values()].find(i => i.status === 'running' || i.status === 'starting')
+}
+
+function isStopped(inst) {
+  return inst.status === 'stopped' || inst.status === 'crashed'
+}
+
+function renderServerList() {
+  document.getElementById('server-list').innerHTML = sortedInstances().map(inst => `
+    <button class="side-btn server-item ${inst.id === detailId ? 'active' : ''}" onclick="navigate(${jsArg(inst.id)})" ${inst.id === detailId ? 'aria-current="true"' : ''}>
+      <span class="server-icon">${serverIconHTML(inst.id)}</span>
+      <span class="server-item-text"><span class="server-item-name">${esc(inst.display_name)}</span>${statusHTML(inst)}</span>
+    </button>`).join('')
+  for (const id of instances.keys()) probeServerIcon(id)
+}
+
+function statusHTML(inst) {
+  return `<span class="status status-${esc(inst.status)}">${statusLabel(inst.status)}</span>`
+}
+
+// Block colours: top, left, right, left edge, right edge
+const BLOCK_COLORS = [
+  ['#83b84f', '#7b5539', '#5f4029', '#6da23f', '#578332'],  // grass
+  ['#c9a2ef', '#8d5fc0', '#6b429b', '#b184e0', '#8d5fc0'],  // amethyst
+  ['#f0dfa8', '#d1b87a', '#b0965a', '#e0ca90', '#c4aa6c'],  // sandstone
+  ['#a9d8ea', '#6fb1cc', '#4d8fac', '#8cc8de', '#6aabc6'],  // ice
+  ['#e58a7a', '#a8483c', '#82342b', '#cc6c5c', '#a8483c'],  // netherrack
+  ['#c9ccd1', '#8b8f96', '#6b6f75', '#adb1b7', '#8b8f96'],  // stone
+]
+
+function hashText(text) {
+  return [...text].reduce((hash, char) => (hash * 31 + char.charCodeAt(0)) >>> 0, 0)
+}
+
+function blockSVG(id) {
+  const [top, left, right, leftEdge, rightEdge] = BLOCK_COLORS[hashText(id) % BLOCK_COLORS.length]
+  return `<svg viewBox="0 0 40 40" aria-hidden="true">
+    <path fill="${top}" d="M20 3l16 8-16 8-16-8z"/><path fill="${left}" d="M4 11l16 8v18L4 29z"/><path fill="${right}" d="M36 11l-16 8v18l16-8z"/>
+    <path fill="${leftEdge}" d="M4 11l16 8v5l-4-2v3l-4-2v-3l-4-2v3l-4-2z"/><path fill="${rightEdge}" d="M36 11l-16 8v5l4-2v3l4-2v-3l4-2v3l4-2z"/></svg>`
+}
+
+const _hasServerIcon = new Map()   // id → whether the server has its own server-icon.png
+
+function serverIconHTML(id) {
+  return _hasServerIcon.get(id) ? `<img src="/api/instances/${encodeURIComponent(id)}/icon" alt="">` : blockSVG(id)
+}
+
+function probeServerIcon(id) {
+  if (_hasServerIcon.has(id)) return
+  _hasServerIcon.set(id, false)
+  const img = new Image()
+  img.onload = () => {
+    _hasServerIcon.set(id, true)
+    renderServerList()
+    if (id === detailId) document.getElementById('server-icon').innerHTML = serverIconHTML(id)
+  }
+  img.src = `/api/instances/${encodeURIComponent(id)}/icon`
+}
+
+// ─── Server header and overview ───────────────────────────────────────────────
+function refreshDetail(inst) {
+  if (!inst) return
+  document.title = `${inst.display_name} · MSM`
+  document.getElementById('detail-name').textContent = inst.display_name
+  document.getElementById('server-icon').innerHTML   = serverIconHTML(inst.id)
+  const status = document.getElementById('detail-badge')
+  status.className   = 'status status-' + inst.status
+  status.textContent = statusLabel(inst.status)
+
+  document.querySelectorAll('[data-server-actions]').forEach(el => { el.innerHTML = serverActionsHTML(inst) })
+  document.getElementById('btn-detail-delete').disabled = !isStopped(inst)
+
+  refreshServerMeta(inst)
+  refreshTiles(inst)
+  renderOnlinePlayers(inst)
+  refreshCrashPanel(inst)
+}
+
+function refreshServerMeta(inst) {
+  const loader = LOADER_NAMES[inst.loader] ?? ''
+  const uptime = inst.status === 'running' && inst.started_at ? `up ${fmtDuration(Date.now() / 1000 - inst.started_at)}` : null
+  const meta = [uptime, `${loader} ${inst.minecraft_version}`.trim()].filter(Boolean).join(' · ')
+  document.getElementById('detail-version').innerHTML =
+    `${esc(meta)}<span class="desktop-only"> · port ${esc(inst.port)}</span>`
+}
+
+function serverActionsHTML(inst) {
+  const id = jsArg(inst.id)
+  if (inst.status === 'starting' || inst.status === 'stopping') return `<button disabled>${statusLabel(inst.status)}…</button>`
+  if (inst.status === 'running') {
+    return `<button onclick="doRestart(${id})">${icon('restart')}Restart</button>
+            <button class="btn-danger" onclick="doStop(${id})">${icon('stop')}Stop</button>`
+  }
+  return `<button class="btn-primary" onclick="doStart(${id})">${icon('play')}${activeInstance() ? 'Switch to this server' : 'Start'}</button>`
+}
+
+function refreshTiles(inst) {
+  const isRunning = inst.status === 'running'
+  const set = (id, value, unit = '', cls = '') => {
+    const el = document.getElementById(id)
+    el.className = cls
+    el.innerHTML = value == null ? '–' : `${esc(value)}${unit ? `<small> ${unit}</small>` : ''}`
+  }
+  set('tile-players', isRunning ? inst.players.length : null)
+  set('tile-tps', inst.tps?.toFixed(1), '', inst.tps == null ? '' : tpsClass(inst.tps))
+  set('tile-ram', inst.ram_mb == null ? null : (inst.ram_mb / 1024).toFixed(1), 'GB')
+  set('tile-cpu', inst.cpu_pct == null ? null : Math.round(inst.cpu_pct), '%')
+  document.getElementById('tile-ram-label').textContent =
+    inst.max_ram_mb ? `Memory, server limit ${+(inst.max_ram_mb / 1024).toFixed(1)} GB` : 'Memory'
 }
 
 function tpsClass(tps) {
-  if (tps >= 18) return 'tps-good'
-  if (tps >= 14) return 'tps-warn'
-  return 'tps-bad'
+  if (tps >= 18) return ''
+  return tps >= 14 ? 'warn' : 'bad'
 }
 
-function cardActionsHTML(inst, running) {
-  const isRunning = inst.status === 'running' || inst.status === 'starting'
-  const isBusy    = inst.status === 'starting' || inst.status === 'stopping'
-  const canStart  = inst.status === 'stopped' || inst.status === 'crashed'
-  const canSwitch = canStart && running && running.id !== inst.id
-
-  let primary = ''
-  if (isRunning) {
-    primary = `<button class="btn-stop" onclick="doStop('${inst.id}')" ${isBusy ? 'disabled' : ''}>Stop</button>`
-  } else if (canSwitch) {
-    primary = `<button class="btn-switch" onclick="doStart('${inst.id}')">Switch To</button>`
-  } else if (canStart) {
-    primary = `<button class="btn-start" onclick="doStart('${inst.id}')" ${running ? 'disabled' : ''}>Start</button>`
-  }
-  return primary + `<button class="btn-detail" onclick="showDetail('${inst.id}')">Details →</button>`
-}
-
-// ─── Detail view ──────────────────────────────────────────────────────────────
-function refreshDetail(inst) {
-  if (!inst) return
-  document.getElementById('detail-name').textContent    = inst.display_name
-  document.getElementById('detail-version').textContent = inst.minecraft_version
-
-  const badge = document.getElementById('detail-badge')
-  badge.className   = 'badge badge-' + inst.status
-  badge.textContent = statusLabel(inst.status)
-
-  const isRunning = inst.status === 'running' || inst.status === 'starting'
-  const isBusy    = inst.status === 'starting' || inst.status === 'stopping'
-
-  const btnStart = document.getElementById('btn-detail-start')
-  const btnStop  = document.getElementById('btn-detail-stop')
-
-  btnStart.classList.toggle('hidden',  isRunning)
-  btnStop.classList.toggle('hidden',  !isRunning)
-  btnStart.disabled = false
-  btnStop.disabled  = isBusy
-
-  // Copying or deleting a running server's files isn't safe
-  const isStopped = inst.status === 'stopped' || inst.status === 'crashed'
-  document.getElementById('btn-detail-duplicate').disabled = !isStopped
-  document.getElementById('btn-detail-delete').disabled    = !isStopped
-
-  refreshPlayerBar(inst)
-  refreshMetricsBar(inst)
-  refreshCrashPanel(inst)
-}
+// Keeps the uptime and charts current while the page is open
+const OVERVIEW_REFRESH_MS = 60_000
+setInterval(() => {
+  const inst = instances.get(detailId)
+  if (!inst || document.hidden) return
+  refreshServerMeta(inst)
+  if (currentPage === 'overview') loadStats(detailId)
+}, OVERVIEW_REFRESH_MS)
 
 function refreshCrashPanel(inst) {
   const panel = document.getElementById('crash-panel')
@@ -415,8 +624,8 @@ function refreshCrashPanel(inst) {
     c.suspected_mods && `<div class="crash-suspects"><span>Suspected mods</span> ${esc(c.suspected_mods)}</div>`,
   ].filter(Boolean).join('')
   const report = c.report_file
-    ? `<a class="btn-outline btn-sm crash-report-link" href="/api/instances/${encodeURIComponent(inst.id)}/crash-report" target="_blank" rel="noopener">View report</a>`
-    : `<span class="crash-no-report">No crash report was written — see the console log</span>`
+    ? `<a class="btn-outline crash-report-link" href="/api/instances/${encodeURIComponent(inst.id)}/crash-report" target="_blank" rel="noopener">View report</a>`
+    : `<span class="crash-no-report">No crash report was written. See the console.</span>`
   panel.innerHTML = `
     <div class="crash-head">
       <span class="crash-title">Last crash</span>
@@ -426,104 +635,81 @@ function refreshCrashPanel(inst) {
     ${rows}`
 }
 
+// ─── Player rows and actions ──────────────────────────────────────────────────
+const SKIN_TONES  = ['#d6a37e', '#b57b55', '#8a5a3c']
+const HAIR_COLORS = ['#4a2f1b', '#c9853a', '#2a2a2c', '#7a7d82']
+
+function faceSVG(name) {
+  const hash = hashText(name)
+  const skin = SKIN_TONES[hash % SKIN_TONES.length]
+  const hair = HAIR_COLORS[(hash >>> 4) % HAIR_COLORS.length]
+  return `<svg class="face" viewBox="0 0 8 8" shape-rendering="crispEdges" aria-hidden="true"><path fill="${skin}" d="M0 0h8v8H0z"/><path fill="${hair}" d="M0 0h8v2H0zM0 2h1v1H0zM7 2h1v1H7z"/><path fill="#fff" d="M1 4h2v1H1zM5 4h2v1H5z"/><path fill="#3b4f9c" d="M2 4h1v1H2zM5 4h1v1H5z"/><path fill="#6b3f2a" d="M3 6h2v1H3z"/></svg>`
+}
+
+function playerRowHTML(key, name, detail = '') {
+  return `<div class="row">
+    ${faceSVG(name)}
+    <div class="row-main"><div class="row-title">${esc(name)}</div>${detail ? `<div class="row-sub">${detail}</div>` : ''}</div>
+    <button class="btn-icon" onclick="openPlayerMenu(${jsArg(key)}, this)" aria-label="Actions for ${esc(name)}">${icon('dots')}</button>
+  </div>`
+}
+
+function renderOnlinePlayers(inst) {
+  const names = [...inst.players].sort((a, b) => a.localeCompare(b))
+  const html  = names.map(name => playerRowHTML(name, name)).join('')
+    || `<p class="empty-note">${inst.status === 'running' ? 'Nobody is online.' : 'The server is not running.'}</p>`
+  document.getElementById('overview-players').innerHTML = html
+  document.getElementById('players-online').innerHTML   = html
+}
+
+/** `key` is a player's name or, for saved players without a known name, their UUID. */
+function openPlayerMenu(key, anchor) {
+  const inst  = instances.get(detailId)
+  const saved = (savedPlayers.get(detailId) ?? []).find(p => p.uuid === key || p.name === key)
+  const name  = saved ? saved.name : key
+  const isRunning = inst.status === 'running'
+  const act = (action) => () => playerAction(inst.id, name, action)
+  const items = []
+  if (saved) {
+    items.push({ label: 'View inventory', onSelect: () => openInventory(saved.uuid) })
+    items.push({
+      label: 'Move to spawn', onSelect: () => movePlayerToSpawn(saved),
+      // A running server would overwrite the change
+      ...(isStopped(inst) ? {} : { isDisabled: true, hint: 'Stop the server first' }),
+    })
+  }
+  if (name && isRunning) {
+    items.push({ label: 'Make operator', onSelect: act('op') }, { label: 'Remove operator', onSelect: act('deop') })
+    if (inst.players.includes(name)) items.push({ label: 'Kick', onSelect: act('kick'), isDanger: true })
+  }
+  if (name) items.push({ label: 'Ban…', onSelect: () => confirmBanPlayer(name), isDanger: true })
+  openMenu(anchor, name ?? key, items)
+}
+
 async function playerAction(instanceId, player, action) {
+  const done = { kick: 'was kicked', op: 'is now an operator', deop: 'is no longer an operator' }[action]
   try {
     await api('POST', `/api/instances/${instanceId}/players/${encodeURIComponent(player)}/${action}`)
-    showToast('Player action', `${action} sent to ${player}`, 'success', 3000)
+    showToast(`${player} ${done}`, '', 'success', 3000)
   } catch (e) {
-    showToast('Player action failed', e.message, 'error', 4000)
+    showToast(`Couldn't change ${player}`, e.message, 'error')
   }
 }
 
-function renderDashboardPlayerPanel() {
-  const panel = document.getElementById('dashboard-player-panel')
-  if (!panel) return
-  const running = [...instances.values()].find(i => i.status === 'running' || i.status === 'starting')
-  if (!running || running.players.length === 0) {
-    panel.classList.add('hidden')
-    return
+async function confirmBanPlayer(name) {
+  const isConfirmed = await askConfirm({
+    title: `Ban ${name}?`,
+    body: 'They can\'t join any of your servers until you unban them.',
+    action: 'Ban player',
+    isDanger: true,
+  })
+  if (!isConfirmed) return
+  try {
+    await api('POST', '/api/bans/players', { username: name })
+    showToast(`${name} was banned`, '', 'success')
+  } catch (e) {
+    showToast(`Couldn't ban ${name}`, e.message, 'error')
   }
-  panel.classList.remove('hidden')
-  document.getElementById('dpp-server-name').textContent = running.display_name
-  const isRunning = running.status === 'running'
-  document.getElementById('dpp-player-tags').innerHTML = running.players.map(p => `
-    <span class="player-tag-wrap">
-      <span class="player-tag">${esc(p)}</span>
-      ${isRunning ? `
-        <span class="player-actions">
-          <button class="player-action-btn" onclick="playerAction(${jsArg(running.id)},${jsArg(p)},'kick')" title="Kick">✕</button>
-          <button class="player-action-btn" onclick="playerAction(${jsArg(running.id)},${jsArg(p)},'op')" title="Op">★</button>
-          <button class="player-action-btn" onclick="playerAction(${jsArg(running.id)},${jsArg(p)},'deop')" title="Deop">☆</button>
-        </span>` : ''}
-    </span>`).join('')
-}
-
-function refreshPlayerBar(inst) {
-  const bar = document.getElementById('player-bar')
-  if (!inst || inst.players.length === 0) { bar.classList.add('hidden'); return }
-  bar.classList.remove('hidden')
-  const isRunning = inst.status === 'running'
-  bar.innerHTML = `<span class="label">Online:</span>` + inst.players.map(p => `
-    <span class="player-tag-wrap">
-      <span class="player-tag">${esc(p)}</span>
-      ${isRunning ? `
-        <span class="player-actions">
-          <button class="player-action-btn" onclick="playerAction(${jsArg(inst.id)},${jsArg(p)},'kick')" title="Kick">✕</button>
-          <button class="player-action-btn" onclick="playerAction(${jsArg(inst.id)},${jsArg(p)},'op')" title="Op">★</button>
-          <button class="player-action-btn" onclick="playerAction(${jsArg(inst.id)},${jsArg(p)},'deop')" title="Deop">☆</button>
-        </span>` : ''}
-    </span>`).join('')
-}
-
-function refreshMetricsBar(inst) {
-  const bar = document.getElementById('metrics-bar')
-  if (!bar) return
-  if (!inst || inst.ram_mb == null) { bar.classList.add('hidden'); return }
-  bar.classList.remove('hidden')
-  const ram = inst.ram_mb >= 1024 ? `${(inst.ram_mb / 1024).toFixed(1)} GB` : `${inst.ram_mb} MB`
-  let html = `<span class="metric-chip">💾 ${ram}</span>`
-  if (inst.tps != null) {
-    html += `<span class="metric-chip metric-tps ${tpsClass(inst.tps)}">⟳ ${inst.tps.toFixed(1)} TPS</span>`
-  }
-  if (inst.cpu_pct != null) {
-    const cpuCls = inst.cpu_pct >= 90 ? 'metric-bad' : inst.cpu_pct >= 70 ? 'metric-warn' : ''
-    html += `<span class="metric-chip ${cpuCls}">⚡ ${inst.cpu_pct.toFixed(1)}%</span>`
-  }
-  bar.innerHTML = html
-}
-
-function detailStart() {
-  if (!detailId) return
-  setDetailError('')
-  const btn = document.getElementById('btn-detail-start')
-  btn.disabled = true
-  doStart(detailId).then(started => { if (!started) btn.disabled = false })
-}
-
-function detailStop() {
-  if (!detailId) return
-  setDetailError('')
-  document.getElementById('btn-detail-stop').disabled = true
-  doStop(detailId)
-}
-
-function setDetailError(msg) {
-  const el = document.getElementById('detail-error')
-  el.textContent = msg
-  el.classList.toggle('hidden', !msg)
-}
-
-// ─── Tab switching ────────────────────────────────────────────────────────────
-function switchTab(name) {
-  document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === name))
-  document.querySelectorAll('.tab-panel').forEach(p => p.classList.toggle('hidden', p.id !== 'tab-' + name))
-  if (name === 'backups'    && detailId) renderBackups()
-  if (name === 'mods'       && detailId) renderMods()
-  if (name === 'datapacks'  && detailId) renderDatapacks()
-  if (name === 'files'      && detailId) openFilesTab(detailId)
-  if (name === 'players'    && detailId) loadPlayerData(detailId)
-  if (name === 'stats'      && detailId) loadStats(detailId)
-  if (name === 'settings' && detailId) { loadSettings(detailId); loadDiskUsage(detailId); loadBackupConfig(detailId); loadAlertsConfig(detailId); loadSchedules(detailId) }
 }
 
 // ─── Files (config editor) ────────────────────────────────────────────────────
@@ -536,8 +722,10 @@ function filesDirty() {
   return _filesPath !== null && document.getElementById('files-text').value !== _filesOriginal
 }
 
-function confirmDiscardFile() {
-  return !filesDirty() || confirm(`Discard your unsaved changes to ${_filesPath}?`)
+async function confirmDiscardFile() {
+  return !filesDirty() || askConfirm({
+    title: 'Discard unsaved changes?', body: `Your changes to ${_filesPath} haven't been saved.`, action: 'Discard', isDanger: true,
+  })
 }
 
 function openFilesTab(id) {
@@ -569,7 +757,7 @@ async function loadFilesDir(dir) {
   }
   list.innerHTML = entries.map((e, i) => `
     <button class="files-item ${e.is_dir ? 'is-dir' : ''} ${e.path === _filesPath ? 'active' : ''}" data-i="${i}">
-      <span class="files-icon">${e.is_dir ? '▸' : '·'}</span>
+      ${icon(e.is_dir ? 'folder' : 'file')}
       <span class="files-name">${esc(e.name)}</span>
       ${e.is_dir ? '' : `<span class="files-size">${fmtSize(e.size)}</span>`}
     </button>`).join('')
@@ -591,7 +779,7 @@ function renderFilesCrumbs(dir) {
 }
 
 async function openFile(path) {
-  if (path === _filesPath || !confirmDiscardFile()) return
+  if (path === _filesPath || !await confirmDiscardFile()) return
   const id = detailId
   try {
     const text = await apiText('GET', `/api/instances/${id}/files/content?path=${encodeURIComponent(path)}`)
@@ -622,8 +810,8 @@ function onFileEdited() {
   document.getElementById('btn-files-revert').disabled = !dirty
 }
 
-function revertFile() {
-  if (_filesPath !== null && confirmDiscardFile()) showFile(_filesPath, _filesOriginal)
+async function revertFile() {
+  if (_filesPath !== null && await confirmDiscardFile()) showFile(_filesPath, _filesOriginal)
 }
 
 async function saveFile() {
@@ -655,7 +843,7 @@ document.addEventListener('keydown', (e) => {
     saveFile()
   }
 })
-window.addEventListener('beforeunload', (e) => { if (filesDirty()) e.preventDefault() })
+window.addEventListener('beforeunload', (e) => { if (filesDirty() || settingsAreDirty()) e.preventDefault() })
 
 // ─── Share mods with players ──────────────────────────────────────────────────
 let _share = null
@@ -691,8 +879,14 @@ function toggleShare(enabled) {
   shareRequest('POST', `/api/instances/${detailId}/distribution`, { enabled })
 }
 
-function newShareLink() {
-  if (!confirm('Create a new link?\n\nThe current link stops working, and Prism instances players already imported stop updating until they download the instance again from the new link.')) return
+async function newShareLink() {
+  const isConfirmed = await askConfirm({
+    title: 'Create a new link?',
+    body: 'The current link stops working. Prism instances players already imported stop updating until they download the instance again from the new link.',
+    action: 'Create new link',
+    isDanger: true,
+  })
+  if (!isConfirmed) return
   shareRequest('POST', `/api/instances/${detailId}/distribution`, { enabled: true, new_link: true })
 }
 
@@ -768,58 +962,57 @@ function prettyDimension(dim) {
   return mod ? `${name} (${mod})` : name
 }
 
+const savedPlayers = new Map()   // id → players with saved data
+
 async function loadPlayerData(id) {
   const el = document.getElementById('players-list')
-  el.innerHTML = '<div class="placeholder">Loading…</div>'
-  let players
+  if (!savedPlayers.has(id)) el.innerHTML = '<p class="empty-note">Loading…</p>'
   try {
-    players = await api('GET', `/api/instances/${id}/playerdata`)
+    savedPlayers.set(id, await api('GET', `/api/instances/${id}/playerdata`))
   } catch (e) {
-    el.innerHTML = `<div class="mods-empty"><p>${esc(e.message)}</p></div>`
+    if (detailId === id) el.innerHTML = `<p class="empty-note">${esc(e.message)}</p>`
     return
   }
-  if (detailId !== id) return
-  if (!players.length) {
-    el.innerHTML = '<div class="mods-empty"><p>No saved player data yet.</p><p class="mods-empty-hint">Players appear here after they have joined the server.</p></div>'
-    return
-  }
-  const running = ['running', 'starting', 'stopping'].includes(instances.get(id)?.status)
-  el.innerHTML = players.map((p, i) => {
-    const name = p.name ?? p.uuid
-    const pos = p.pos ? p.pos.map(c => Math.round(c)).join(', ') : '—'
-    return `<div class="player-row">
-      <div class="wl-avatar">${esc((p.name ?? '?')[0].toUpperCase())}</div>
-      <div class="player-main">
-        <div class="player-name">${esc(name)}</div>
-        <div class="player-where">${esc(prettyDimension(p.dimension))} <span class="player-pos">${esc(pos)}</span></div>
-      </div>
-      <div class="player-saved" title="Player file last written">${esc(new Date(p.last_saved * 1000).toLocaleString())}</div>
-      <div class="mod-actions">
-        <button class="btn-outline btn-mod-action" data-i="${i}" data-act="inv">Inventory</button>
-        <button class="btn-outline btn-mod-action" data-i="${i}" data-act="spawn" ${running ? 'disabled title="Stop the server first — a running server would overwrite the change"' : ''}>Move to spawn</button>
-      </div>
-    </div>`
-  }).join('')
-  el.querySelectorAll('button[data-act]').forEach(b => {
-    const p = players[Number(b.dataset.i)]
-    b.onclick = () => b.dataset.act === 'inv' ? openInventory(p.uuid) : movePlayerToSpawn(p, b)
-  })
+  if (detailId === id) renderSavedPlayers()
 }
 
-async function movePlayerToSpawn(p, btn) {
+function refreshPlayers(inst) {
+  refreshTiles(inst)
+  renderOnlinePlayers(inst)
+  renderSavedPlayers()
+}
+
+function renderSavedPlayers() {
+  const saved = savedPlayers.get(detailId)
+  if (!saved) return
+  const online  = instances.get(detailId)?.players ?? []
+  const offline = saved.filter(p => !online.includes(p.name))
+  document.getElementById('players-list').innerHTML = offline.map(p => {
+    const pos = p.pos ? ` · ${p.pos.map(c => Math.round(c)).join(', ')}` : ''
+    return playerRowHTML(p.uuid, p.name ?? p.uuid, `${esc(fmtDate(p.last_saved))} · ${esc(prettyDimension(p.dimension) + pos)}`)
+  }).join('') || '<p class="empty-note">Players appear here after they have joined and left the server.</p>'
+}
+
+function setPlayersMsg(text, type) {
+  const el = document.getElementById('players-msg')
+  el.textContent = text
+  el.className = 'mods-msg ' + type
+}
+
+async function movePlayerToSpawn(p) {
   const name = p.name ?? p.uuid
-  if (!confirm(`Move ${name} to the world spawn in the Overworld?\n\nUse this for players stuck somewhere they can't escape. The previous player file is kept as ${p.uuid}.dat.msm-bak.`)) return
-  btn.disabled = true
-  const msg = document.getElementById('players-msg')
+  const isConfirmed = await askConfirm({
+    title: `Move ${name} to spawn?`,
+    body: `They will be at the world spawn in the Overworld, for example if they are stuck. The previous player file is kept as ${p.uuid}.dat.msm-bak.`,
+    action: 'Move to spawn',
+  })
+  if (!isConfirmed) return
   try {
     const res = await api('POST', `/api/instances/${detailId}/playerdata/${p.uuid}/move-to-spawn`)
-    msg.textContent = `Moved ${name} to ${res.pos.map(c => Math.round(c)).join(', ')} in the Overworld.`
-    msg.className = 'mods-msg success'
+    setPlayersMsg(`Moved ${name} to ${res.pos.map(c => Math.round(c)).join(', ')} in the Overworld.`, 'success')
     loadPlayerData(detailId)
   } catch (e) {
-    btn.disabled = false
-    msg.textContent = e.message
-    msg.className = 'mods-msg error'
+    showToast(`Couldn't move ${name}`, e.message, 'error')
   }
 }
 
@@ -842,9 +1035,7 @@ async function openInventory(uuid) {
   try {
     p = await api('GET', `/api/instances/${id}/playerdata/${uuid}`)
   } catch (e) {
-    const msg = document.getElementById('players-msg')
-    msg.textContent = e.message
-    msg.className = 'mods-msg error'
+    showToast('Couldn\'t open the inventory', e.message, 'error')
     return
   }
   const bySlot = (items) => new Map(items.map(it => [it.slot, it]))
@@ -906,7 +1097,9 @@ function appendLogLine(line, timestamp, autoScroll = true) {
 
   const div = document.createElement('div')
   div.className = 'log-line ' + logLevel(line)
-  div.innerHTML = `<span class="log-ts">${fmtTime(timestamp)}</span><span class="log-msg">${esc(line)}</span>`
+  // "[12:00:00] [Server thread/INFO] [mod]: " takes up most of a phone's width, so it's hidden there
+  const prefix = line.match(/^(\[[^\]]*\]\s*)+:\s*/)?.[0] ?? ''
+  div.innerHTML = `<span class="log-ts">${fmtTime(timestamp)}</span><span class="log-msg"><span class="log-prefix">${esc(prefix)}</span>${esc(line.slice(prefix.length))}</span>`
   el.appendChild(div)
 
   while (el.children.length > 1000) el.removeChild(el.firstChild)
@@ -1207,7 +1400,7 @@ function submitCmd(e) {
     if (cmdHistory.length > 100) cmdHistory.pop()
     localStorage.setItem('cmd_history', JSON.stringify(cmdHistory))
   }
-  api('POST', `/api/instances/${detailId}/cmd`, { command: cmd }).catch(() => {})
+  api('POST', `/api/instances/${detailId}/cmd`, { command: cmd }).catch(e => showActionError(detailId, e.message))
 }
 
 // ─── Add Instance modal ───────────────────────────────────────────────────────
@@ -1254,14 +1447,15 @@ async function submitAdd(e) {
     const inst = await api('POST', '/api/instances', data)
     instances.set(inst.id, inst)
     logs.set(inst.id, [])
-    renderDashboard()
+    renderServerList()
     closeAddModal()
+    navigate(inst.id, 'overview')
   } catch (err) {
     errorEl.textContent = err.message
     errorEl.classList.remove('hidden')
   } finally {
     btn.disabled    = false
-    btn.textContent = 'Add Instance'
+    btn.textContent = 'Add server'
   }
 }
 
@@ -1298,9 +1492,9 @@ async function submitDuplicate(e) {
     const inst = await api('POST', `/api/instances/${detailId}/duplicate`, { id: slugify(name), display_name: name })
     instances.set(inst.id, inst)
     if (!logs.has(inst.id)) logs.set(inst.id, [])
-    renderDashboard()
+    renderServerList()
     closeDuplicateModal()
-    showDetail(inst.id)
+    navigate(inst.id, 'overview')
   } catch (err) {
     errorEl.textContent = err.message
     errorEl.classList.remove('hidden')
@@ -1365,8 +1559,12 @@ function onInstanceRemoved(id) {
   instances.delete(id)
   logs.delete(id)
   backups.delete(id)
-  if (detailId === id) showDashboard()
-  renderDashboard()
+  renderServerList()
+  if (detailId !== id) return
+  clearUnsavedEdits()
+  detailId = null
+  history.replaceState(null, '', '#')
+  applyRoute()
 }
 
 // ─── Backups ──────────────────────────────────────────────────────────────────
@@ -1379,114 +1577,128 @@ async function loadBackups(id) {
 }
 
 function renderBackups() {
-  const list = detailId ? (backups.get(detailId) ?? null) : null
-  const container = document.getElementById('backup-list')
-  if (!container) return
-
-  if (list === null) {
-    container.innerHTML = '<div class="placeholder">Loading…</div>'
-    return
-  }
-  if (list.length === 0) {
-    container.innerHTML = '<div class="placeholder">No backups yet.</div>'
-    return
-  }
-  container.innerHTML = list.map(b => backupRowHTML(b)).join('')
+  const list = backups.get(detailId) ?? null
+  document.getElementById('backup-list').innerHTML =
+    list === null ? '<p class="empty-note">Loading…</p>'
+    : list.length === 0 ? '<p class="empty-note">No backups yet.</p>'
+    : list.map(backupRowHTML).join('')
+  renderBackupSummary()
 }
 
-function backupRowHTML(b) {
-  const name = esc(b.filename)
-  const enc  = encodeURIComponent(b.filename)
-  const otherInstances = [...instances.values()].filter(i => i.id !== detailId)
-  const copyOpts = otherInstances.length
-    ? otherInstances.map(i => `<option value="${esc(i.id)}">${esc(i.display_name)}</option>`).join('')
-    : ''
-  const copyControl = otherInstances.length
-    ? `<span class="backup-copy-wrap">
-        <select class="backup-copy-select" id="copy-sel-${enc}">
-          <option value="">Copy to…</option>
-          ${copyOpts}
-        </select>
-        <button class="btn-icon" title="Copy" onclick="doCopyBackup('${name}', '${enc}')">⧉</button>
-      </span>`
-    : ''
-  const kind = b.world_only === true ? 'World only' : b.world_only === false ? 'Full' : null
-  const restoreBtn = b.pinned
-    ? `<button class="btn-outline btn-sm btn-restore btn-rollback" title="Restore the server to exactly how it was before the update" onclick="doRestore('${name}')">↺ Roll back</button>`
-    : `<button class="btn-icon btn-restore" title="Restore" onclick="doRestore('${name}')">↺</button>`
-  return `<div class="backup-row ${b.pinned ? 'backup-pinned' : ''}" id="backup-row-${enc}">
-    <div class="backup-info">
-      ${b.label ? `<span class="backup-label">${esc(b.label)}</span>` : ''}
-      <span class="backup-filename">${name}</span>
-      <span class="backup-meta">${fmtSize(b.size_bytes)} &middot; ${fmtDate(b.created_at)}${kind ? ` &middot; ${kind}` : ''}${b.pinned ? ' &middot; <span class="backup-kept" title="Pre-update backups are kept outside the normal rotation (newest 3)">kept</span>' : ''}</span>
+function backupRowHTML(b, index) {
+  const kind = b.world_only === true ? 'World only' : b.world_only === false ? 'Whole server' : null
+  const meta = [fmtSize(b.size_bytes), kind, b.label ? b.filename : null].filter(Boolean).join(' · ')
+  return `<div class="row">
+    <div class="row-main">
+      <div class="row-title">${esc(b.label || fmtDate(b.created_at))}</div>
+      <div class="row-sub">${b.label ? esc(fmtDate(b.created_at)) + ' · ' : ''}${esc(meta)}</div>
     </div>
-    <div class="backup-actions">
-      ${copyControl}
-      <a class="btn-icon" title="Download" href="/api/instances/${esc(detailId)}/backups/${enc}/download" download="${name}">⬇</a>
-      ${restoreBtn}
-      <button class="btn-icon btn-danger" title="Delete" onclick="doDeleteBackup('${name}', '${enc}')">✕</button>
-    </div>
+    ${b.pinned ? '<span class="tag tag-warn" title="Backups from before an update are kept outside the normal rotation (newest 3)">Kept</span>' : ''}
+    <button class="btn-icon" onclick="openBackupMenu(${index}, this)" aria-label="Actions for this backup">${icon('dots')}</button>
   </div>`
 }
 
-async function doDeleteBackup(filename, enc) {
-  if (!detailId) return
-  if (!confirm(`Delete backup "${filename}"?\n\nThis cannot be undone.`)) return
-  const row = document.getElementById('backup-row-' + enc)
-  if (row) row.style.opacity = '0.4'
+function openBackupMenu(index, anchor) {
+  const b = backups.get(detailId)?.[index]
+  if (!b) return
+  const inst = instances.get(detailId)
+  const others = sortedInstances().filter(i => i.id !== detailId)
+  openMenu(anchor, b.label || fmtDate(b.created_at), [
+    { label: b.pinned ? 'Roll back…' : 'Restore…', onSelect: () => doRestore(b.filename),
+      ...(isStopped(inst) ? {} : { isDisabled: true, hint: 'Stop the server first' }) },
+    { label: 'Download', href: `/api/instances/${encodeURIComponent(detailId)}/backups/${encodeURIComponent(b.filename)}/download`, download: b.filename },
+    ...(others.length ? [{ label: 'Copy to another server…', onSelect: () => openCopyMenu(b, anchor, others) }] : []),
+    { label: 'Delete…', onSelect: () => doDeleteBackup(b), isDanger: true },
+  ])
+}
+
+function openCopyMenu(b, anchor, others) {
+  openMenu(anchor, 'Copy to', others.map(inst => ({
+    label: inst.display_name, lead: serverIconHTML(inst.id), onSelect: () => doCopyBackup(b.filename, inst),
+  })))
+}
+
+const backupConfigs = new Map()   // id → automatic backup settings
+
+async function fetchBackupConfig(id) {
   try {
-    await api('DELETE', `/api/instances/${detailId}/backups/${enc}`)
-    if (row) row.remove()
-    const list = backups.get(detailId) ?? []
-    backups.set(detailId, list.filter(b => b.filename !== filename))
-    if ((backups.get(detailId) ?? []).length === 0) renderBackups()
+    backupConfigs.set(id, await api('GET', `/api/instances/${id}/backup-config`))
+    if (detailId === id) renderBackupSummary()
+  } catch { /* the summary just leaves the schedule out */ }
+}
+
+function renderBackupSummary() {
+  const cfg  = backupConfigs.get(detailId)
+  const list = backups.get(detailId)
+  const schedule = !cfg ? '' : cfg.enabled
+    ? `Automatic: ${describeCron(cfg.schedule)}, keeping the last ${cfg.keep_count}`
+    : 'Automatic backups are off'
+  const latest = list?.length ? Math.max(...list.map(b => b.created_at)) : null
+  document.getElementById('backup-schedule-note').textContent = schedule
+  document.getElementById('overview-backup').innerHTML =
+    `${latest ? `Last backup ${esc(fmtDate(latest))}` : list ? 'No backups yet' : 'Loading…'}<br><span class="dim">${esc(schedule)}</span>`
+}
+
+function describeCron(cron) {
+  const daily = cron.match(/^(\d{1,2}) (\d{1,2}) \* \* \*$/)
+  return daily ? `daily at ${daily[2].padStart(2, '0')}:${daily[1].padStart(2, '0')}` : `schedule ${cron}`
+}
+
+function setBackupBusy(isBusy) {
+  document.querySelectorAll('[data-create-backup]').forEach(b => {
+    b.disabled = isBusy
+    b.textContent = isBusy ? 'Backing up…' : 'Back up now'
+  })
+}
+
+async function doDeleteBackup(b) {
+  const id = detailId
+  const isConfirmed = await askConfirm({
+    title: 'Delete this backup?', body: `${b.label || fmtDate(b.created_at)} (${b.filename}). This can't be undone.`, action: 'Delete backup', isDanger: true,
+  })
+  if (!isConfirmed) return
+  try {
+    await api('DELETE', `/api/instances/${id}/backups/${encodeURIComponent(b.filename)}`)
+    backups.set(id, (backups.get(id) ?? []).filter(x => x.filename !== b.filename))
+    if (detailId === id) renderBackups()
   } catch (e) {
-    if (row) row.style.opacity = ''
     setBackupMsg('Delete failed: ' + e.message, 'error')
   }
 }
 
-async function doCopyBackup(filename, enc) {
-  if (!detailId) return
-  const sel = document.getElementById('copy-sel-' + enc)
-  const target = sel?.value
-  if (!target) return
-  const targetName = instances.get(target)?.display_name ?? target
-  if (!confirm(`Copy "${filename}" to "${targetName}"?`)) { sel.value = ''; return }
+async function doCopyBackup(filename, target) {
+  setBackupMsg(`Copying to ${target.display_name}…`, '')
   try {
-    await api('POST', `/api/instances/${detailId}/backups/${enc}/copy`, { target_instance_id: target })
-    sel.value = ''
-    setBackupMsg(`Copied to ${targetName}.`, 'success')
+    await api('POST', `/api/instances/${detailId}/backups/${encodeURIComponent(filename)}/copy`, { target_instance_id: target.id })
+    setBackupMsg(`Copied to ${target.display_name}.`, 'success')
   } catch (e) {
-    sel.value = ''
     setBackupMsg('Copy failed: ' + e.message, 'error')
   }
 }
 
 async function doCreateBackup() {
   if (!detailId) return
-  const btn = document.getElementById('btn-create-backup')
-  btn.disabled = true
+  setBackupBusy(true)
   setBackupMsg('Backup in progress…', '')
   try {
     await api('POST', `/api/instances/${detailId}/backups`)
-    // BackupDone SSE event will re-enable the button and update the list
+    // The backup_done event re-enables the button and updates the list
   } catch (e) {
     setBackupMsg('Backup failed: ' + e.message, 'error')
-    btn.disabled = false
+    showToast('Backup failed', e.message, 'error')
+    setBackupBusy(false)
   }
 }
 
 async function doRestore(filename) {
   if (!detailId) return
   const b = (backups.get(detailId) ?? []).find(x => x.filename === filename)
-  const what = b?.label ? `${b.label} (${filename})` : filename
+  const what = b?.label || (b ? `the backup from ${fmtDate(b.created_at)}` : filename)
   const scope = b?.world_only
     ? 'The world folders are replaced with the backup\'s — world changes made since then are lost. Mods and configs are left alone.'
     : 'The server folder is made to match the backup exactly: mods, configs, the loader and the world. Anything added or changed since — including world progress — is discarded. MSM\'s version, loader and Java settings are put back too.'
-  if (!confirm(`Roll back to ${what}?\n\n${scope}\n\nThe server must be stopped.`)) return
-  const btns = document.querySelectorAll('.btn-restore')
-  btns.forEach(b => b.disabled = true)
+  if (!await askConfirm({ title: `Restore ${what}?`, body: scope, action: 'Restore', isDanger: true })) return
+  setBackupMsg('Restoring…', '')
   try {
     const res = await api('POST', `/api/instances/${detailId}/backups/${encodeURIComponent(filename)}/restore`)
     const settings = res.settings_restored
@@ -1495,8 +1707,6 @@ async function doRestore(filename) {
     setBackupMsg(`Restored ${res.full ? 'the whole server' : 'the world'} from ${filename}.${settings}`, 'success')
   } catch (e) {
     setBackupMsg('Restore failed: ' + e.message, 'error')
-  } finally {
-    btns.forEach(b => b.disabled = false)
   }
 }
 
@@ -1505,7 +1715,7 @@ function setBackupMsg(text, type) {
   const el = document.getElementById('backup-status-msg')
   if (!el) return
   el.textContent = text
-  el.className = 'backup-msg' + (type ? ' ' + type : '')
+  el.className = 'mods-msg' + (type ? ' ' + type : '')
   el.classList.remove('hidden')
   if (_backupMsgTimer) clearTimeout(_backupMsgTimer)
   if (type === 'success') {
@@ -1529,9 +1739,10 @@ function renderMods() {
 
   const btnCheck = document.getElementById('btn-check-updates')
   const btnAll   = document.getElementById('btn-update-all')
+  const query    = document.getElementById('mod-search').value.trim().toLowerCase()
 
   if (data === null) {
-    container.innerHTML = '<div class="placeholder">Loading…</div>'
+    container.innerHTML = '<p class="empty-note">Loading…</p>'
     return
   }
 
@@ -1539,61 +1750,62 @@ function renderMods() {
   const updateMap = updates ? Object.fromEntries(updates.map(u => [u.project_id, u])) : null
 
   if (mods.length === 0) {
-    container.innerHTML = `<div class="mods-empty">
-      <p>No mods found in the lock file.</p>
-      <p class="mods-empty-hint">Click <strong>Scan Mods</strong> to detect mods from the server's <code>mods/</code> directory.</p>
+    container.innerHTML = `<div class="empty-note">
+      <p>No mods found yet. MSM can look for them in the server's <code>mods</code> folder.</p>
+      <button class="btn-outline" onclick="doScanMods()">Scan mods folder</button>
     </div>`
     btnCheck.disabled = true
-    btnAll.disabled   = true
+    btnAll.classList.add('hidden')
     return
   }
 
   btnCheck.disabled = false
   const updateCount = updates ? updates.length : 0
-  btnAll.disabled   = updateCount === 0
-  btnAll.textContent = updateCount > 0 ? `Update All (${updateCount})` : 'Update All'
+  btnAll.disabled   = false
+  btnAll.textContent = `Update all (${updateCount})`
+  btnAll.classList.toggle('hidden', updateCount === 0)
 
-  container.innerHTML = mods.map(m => modRowHTML(m, updateMap ? updateMap[m.modrinth_project_id] : null)).join('')
+  container.innerHTML = mods
+    .filter(m => m.name.toLowerCase().includes(query) || m.filename.toLowerCase().includes(query))
+    .map(m => modRowHTML(m, updateMap?.[m.modrinth_project_id])).join('')
+    || '<p class="empty-note">No installed mod matches.</p>'
+}
+
+function versionHTML(version, update) {
+  return esc(version) + (update ? ` → <span class="new-version">${esc(update.latest_version_number)}</span>` : '')
 }
 
 function modRowHTML(mod, update) {
-  const hasUpdate = !!update
-  const statusClass = update === undefined ? '' : (hasUpdate ? 'has-update' : 'up-to-date')
-  let versionCol = ''
-
-  if (update === undefined) {
-    // updates not yet checked
-    versionCol = `<span class="mod-version">${esc(mod.version_number)}</span>`
-  } else if (hasUpdate) {
-    versionCol = `
-      <span class="mod-version">${esc(mod.version_number)}</span>
-      <span class="mod-arrow">→</span>
-      <span class="mod-new-version">${esc(update.latest_version_number)}</span>`
-  } else {
-    versionCol = `
-      <span class="mod-version">${esc(mod.version_number)}</span>
-      <span class="mod-uptodate">✓</span>`
-  }
-
-  if (!mod.modrinth_project_id) {
-    versionCol = `<span class="mod-tag" title="${esc(mod.filename)}">not on Modrinth</span>`
-  }
-
-  const updateBtn = hasUpdate
-    ? `<button class="btn-outline btn-mod-update" onclick="doUpdateMod('${esc(mod.modrinth_project_id)}', this)">Update</button>`
+  const file = jsArg(encodeURIComponent(mod.filename))
+  const updateBtn = update
+    ? `<button class="btn-outline" onclick="doUpdateMod(${jsArg(mod.modrinth_project_id)}, this)">Update</button>`
     : ''
-  // Encoded for the URL and safe inside the single-quoted onclick attribute
-  const file = encodeURIComponent(mod.filename).replace(/'/g, '%27')
-  const toggleBtn = mod.disabled
-    ? `<button class="btn-outline btn-mod-action" onclick="setModEnabled('${file}', true, this)">Enable</button>`
-    : `<button class="btn-outline btn-mod-action" onclick="setModEnabled('${file}', false, this)">Disable</button>`
-  const removeBtn = `<button class="btn-outline btn-mod-action btn-mod-remove" onclick="removeMod('${file}', this)" title="Delete this mod">✕</button>`
-
-  return `<div class="mod-row ${statusClass} ${mod.disabled ? 'mod-disabled' : ''}">
-    <div class="mod-name">${esc(mod.name)}${mod.disabled ? ' <span class="mod-tag">disabled</span>' : ''}</div>
-    <div class="mod-version-cell">${versionCol}</div>
-    <div class="mod-actions">${updateBtn}${toggleBtn}${removeBtn}</div>
+  return `<div class="row ${mod.disabled ? 'row-off' : ''}">
+    <div class="row-main">
+      <div class="row-title">${esc(mod.name)}</div>
+      <div class="row-sub">${mod.modrinth_project_id ? versionHTML(mod.version_number, update) : 'Not on Modrinth'}</div>
+    </div>
+    ${updateBtn}
+    <input type="checkbox" ${mod.disabled ? '' : 'checked'} onchange="setModEnabled(${file}, this.checked, this)" aria-label="${esc(mod.name)} enabled">
+    <button class="btn-icon" onclick="openModMenu(${file}, this)" aria-label="Actions for ${esc(mod.name)}">${icon('dots')}</button>
   </div>`
+}
+
+function openModMenu(encodedFile, anchor) {
+  const mod = modsData.get(detailId)?.mods.find(m => encodeURIComponent(m.filename) === encodedFile)
+  if (!mod) return
+  openMenu(anchor, mod.name, [
+    ...(mod.modrinth_project_id
+      ? [{ label: 'View on Modrinth', href: `https://modrinth.com/mod/${encodeURIComponent(mod.modrinth_project_id)}` }] : []),
+    { label: 'Remove…', hint: mod.filename, onSelect: () => removeMod(encodedFile), isDanger: true },
+  ])
+}
+
+function openModsMenu(anchor) {
+  openMenu(anchor, 'Mods', [
+    { label: 'Scan mods folder', hint: 'After adding or removing files by hand', onSelect: doScanMods },
+    { label: 'Share mods with players', onSelect: openShareModal },
+  ])
 }
 
 function afterModChange(mods, message) {
@@ -1612,20 +1824,25 @@ async function setModEnabled(encodedFile, enabled, btn) {
     afterModChange(mods, `${enabled ? 'Enabled' : 'Disabled'} ${decodeURIComponent(encodedFile).replace(/\.disabled$/, '')}.`)
   } catch (e) {
     btn.disabled = false
+    btn.checked  = !enabled
     setModsMsg(e.message, 'error')
   }
 }
 
-async function removeMod(encodedFile, btn) {
+async function removeMod(encodedFile) {
   if (!detailId) return
   const file = decodeURIComponent(encodedFile)
-  if (!confirm(`Delete ${file}?\n\nThe file is removed from the server's mods folder. Other mods that depend on it may stop the server from starting.`)) return
-  btn.disabled = true
+  const isConfirmed = await askConfirm({
+    title: 'Remove this mod?',
+    body: `${file} is deleted from the server's mods folder. Mods that depend on it may stop the server from starting.`,
+    action: 'Remove mod',
+    isDanger: true,
+  })
+  if (!isConfirmed) return
   try {
     const mods = await api('DELETE', `/api/instances/${detailId}/mods/files/${encodedFile}`)
     afterModChange(mods, `Removed ${file}.`)
   } catch (e) {
-    btn.disabled = false
     setModsMsg(e.message, 'error')
   }
 }
@@ -1734,7 +1951,7 @@ function renderDatapacks() {
   const btnAll   = document.getElementById('btn-update-all-dp')
 
   if (data === null) {
-    container.innerHTML = '<div class="placeholder">Loading…</div>'
+    container.innerHTML = '<p class="empty-note">Loading…</p>'
     return
   }
 
@@ -1742,48 +1959,27 @@ function renderDatapacks() {
   const updateMap = updates ? Object.fromEntries(updates.map(u => [u.project_id, u])) : null
 
   if (datapacks.length === 0) {
-    container.innerHTML = `<div class="mods-empty">
-      <p>No datapacks found in the lock file.</p>
-      <p class="mods-empty-hint">Click <strong>Scan Datapacks</strong> to detect datapacks from the world's <code>datapacks/</code> directory.</p>
-    </div>`
+    container.innerHTML = '<p class="empty-note">No datapacks found yet. Scan folder looks for them in the world\'s <code>datapacks</code> folder.</p>'
     btnCheck.disabled = true
-    btnAll.disabled   = true
+    btnAll.classList.add('hidden')
     return
   }
 
   btnCheck.disabled = false
   const updateCount = updates ? updates.length : 0
-  btnAll.disabled   = updateCount === 0
-  btnAll.textContent = updateCount > 0 ? `Update All (${updateCount})` : 'Update All'
+  btnAll.disabled   = false
+  btnAll.textContent = `Update all (${updateCount})`
+  btnAll.classList.toggle('hidden', updateCount === 0)
 
-  container.innerHTML = datapacks.map(d => datapackRowHTML(d, updateMap ? updateMap[d.modrinth_project_id] : null)).join('')
+  container.innerHTML = datapacks.map(d => datapackRowHTML(d, updateMap?.[d.modrinth_project_id])).join('')
 }
 
 function datapackRowHTML(dp, update) {
-  const hasUpdate = !!update
-  const statusClass = update === undefined ? '' : (hasUpdate ? 'has-update' : 'up-to-date')
-  let versionCol = ''
-
-  if (update === undefined) {
-    versionCol = `<span class="mod-version">${esc(dp.version_number)}</span>`
-  } else if (hasUpdate) {
-    versionCol = `
-      <span class="mod-version">${esc(dp.version_number)}</span>
-      <span class="mod-arrow">→</span>
-      <span class="mod-new-version">${esc(update.latest_version_number)}</span>`
-  } else {
-    versionCol = `
-      <span class="mod-version">${esc(dp.version_number)}</span>
-      <span class="mod-uptodate">✓</span>`
-  }
-
-  const updateBtn = hasUpdate
-    ? `<button class="btn-outline btn-mod-update" onclick="doUpdateDatapack('${esc(dp.modrinth_project_id)}', this)">Update</button>`
+  const updateBtn = update
+    ? `<button class="btn-outline" onclick="doUpdateDatapack(${jsArg(dp.modrinth_project_id)}, this)">Update</button>`
     : ''
-
-  return `<div class="mod-row ${statusClass}">
-    <div class="mod-name">${esc(dp.name)}</div>
-    <div class="mod-version-cell">${versionCol}</div>
+  return `<div class="row">
+    <div class="row-main"><div class="row-title">${esc(dp.name)}</div><div class="row-sub">${versionHTML(dp.version_number, update)}</div></div>
     ${updateBtn}
   </div>`
 }
@@ -2217,8 +2413,9 @@ async function finishSetup() {
     })
     instances.set(inst.id, inst)
     logs.set(inst.id, [])
-    renderDashboard()
+    renderServerList()
     closeSetupModal()
+    navigate(inst.id, 'overview')
   } catch (err) {
     btn.disabled = false
     btn.textContent = 'Add to MSM'
@@ -2354,6 +2551,7 @@ async function submitImport() {
   document.getElementById('import-progress-msg').textContent = 'Starting import…'
 
   try {
+    _opensNewServer = true
     await api('POST', '/api/setup/import-modpack', { version_id: versionId, server_path: dir, instance_name: name, port })
     // Progress via SSE — wait for modpack_done / modpack_failed
   } catch (err) {
@@ -2374,11 +2572,12 @@ function appendImportLog(msg, isError = false) {
 
 function onModpackDone() {
   document.getElementById('import-progress-msg').textContent = 'Import complete!'
-  appendImportLog('✓ Server is ready — find it in the dashboard.')
+  appendImportLog('✓ Server is ready. Find it in the server list.')
   document.getElementById('btn-import-close').classList.remove('hidden')
 }
 
 function onModpackFailed(error) {
+  _opensNewServer = false
   appendImportLog('✗ ' + error, true)
   document.getElementById('import-progress-msg').textContent = ''
   document.getElementById('btn-import-close').classList.remove('hidden')
@@ -2521,6 +2720,7 @@ async function submitFtb() {
   document.getElementById('ftb-progress-msg').textContent = 'Starting import…'
 
   try {
+    _opensNewServer = true
     await api('POST', '/api/setup/import-ftb', {
       pack_id: ftbSelectedPack.id,
       version_id: versionId,
@@ -2547,11 +2747,12 @@ function appendFtbLog(msg, isError = false) {
 
 function onFtbDone() {
   document.getElementById('ftb-progress-msg').textContent = 'Import complete!'
-  appendFtbLog('✓ Server is ready — find it in the dashboard.')
+  appendFtbLog('✓ Server is ready. Find it in the server list.')
   document.getElementById('btn-ftb-close').classList.remove('hidden')
 }
 
 function onFtbFailed(error) {
+  _opensNewServer = false
   appendFtbLog('✗ ' + error, true)
   document.getElementById('ftb-progress-msg').textContent = ''
   document.getElementById('btn-ftb-close').classList.remove('hidden')
@@ -2687,8 +2888,12 @@ async function submitAddMod() {
   if (!detailId || !_addModSelectedHit) return
   const versionId = document.getElementById('add-mod-version').value
   if (!versionId) return
-  if (_addModSelectedHit.server_side === 'unsupported' &&
-      !confirm(`${_addModSelectedHit.title} is marked client-only on Modrinth. Servers usually crash on startup with client-only mods installed.\n\nAdd it anyway?`)) return
+  if (_addModSelectedHit.server_side === 'unsupported' && !await askConfirm({
+    title: `Add ${_addModSelectedHit.title} anyway?`,
+    body: 'It is marked client-only on Modrinth. Servers usually crash on startup with client-only mods installed.',
+    action: 'Add anyway',
+    isDanger: true,
+  })) return
 
   const btn = document.getElementById('btn-add-mod-submit')
   const errEl = document.getElementById('add-mod-error')
@@ -2764,12 +2969,12 @@ function renderWhitelist() {
     .sort((a, b) => a.name.localeCompare(b.name))
     .map(e => `
       <div class="wl-row" id="wl-row-${esc(e.name)}">
-        <div class="wl-avatar">${esc(e.name[0].toUpperCase())}</div>
+        ${faceSVG(e.name)}
         <div class="wl-info">
           <span class="wl-name">${esc(e.name)}</span>
           <span class="wl-uuid">${esc(e.uuid)}</span>
         </div>
-        <button class="wl-remove" onclick="removeFromWhitelist('${esc(e.name)}')" title="Remove">✕</button>
+        <button class="wl-remove" onclick="removeFromWhitelist('${esc(e.name)}')" aria-label="Remove">${icon('close')}</button>
       </div>`).join('')
 }
 
@@ -2845,12 +3050,12 @@ function renderBanPlayers() {
   el.innerHTML = banPlayers
     .slice().sort((a, b) => a.name.localeCompare(b.name))
     .map(p => `<div class="wl-row">
-      <div class="wl-avatar ban-avatar">${esc(p.name[0].toUpperCase())}</div>
+      ${faceSVG(p.name)}
       <div class="wl-info">
         <span class="wl-name">${esc(p.name)}</span>
         <span class="wl-uuid">${esc(p.reason)}</span>
       </div>
-      <button class="wl-remove" onclick="unbanPlayer('${esc(p.name)}')" title="Unban">✕</button>
+      <button class="wl-remove" onclick="unbanPlayer('${esc(p.name)}')" aria-label="Unban">${icon('close')}</button>
     </div>`).join('')
 }
 
@@ -2860,12 +3065,12 @@ function renderBanIps() {
   if (banIps.length === 0) { el.innerHTML = '<div class="wl-empty">No IP bans.</div>'; return }
   el.innerHTML = banIps
     .map(e => `<div class="wl-row">
-      <div class="wl-avatar ban-avatar" style="font-size:11px;font-family:var(--mono)">IP</div>
+      ${icon('shield')}
       <div class="wl-info">
         <span class="wl-name">${esc(e.ip)}</span>
         <span class="wl-uuid">${esc(e.reason)}</span>
       </div>
-      <button class="wl-remove" onclick="unbanIp('${esc(e.ip)}')" title="Unban">✕</button>
+      <button class="wl-remove" onclick="unbanIp('${esc(e.ip)}')" aria-label="Unban">${icon('close')}</button>
     </div>`).join('')
 }
 
@@ -2927,117 +3132,205 @@ function showBanMsg(text, type) {
 }
 
 // ─── Settings tab ─────────────────────────────────────────────────────────────
+// `fallback` is what Minecraft uses when server.properties doesn't have the option
 const SERVER_PROPS = [
-  { key: 'motd',                label: 'Server Description (MOTD)', type: 'text' },
-  { key: 'max-players',         label: 'Max Players',              type: 'number', min: 1, max: 1000 },
-  { key: 'online-mode',         label: 'Online Mode',              type: 'boolean' },
-  { key: 'white-list',          label: 'Enforce Whitelist',        type: 'boolean' },
-  { key: 'difficulty',          label: 'Difficulty',               type: 'select', options: ['peaceful','easy','normal','hard'] },
-  { key: 'gamemode',            label: 'Default Gamemode',         type: 'select', options: ['survival','creative','adventure','spectator'] },
-  { key: 'pvp',                 label: 'PvP',                      type: 'boolean' },
-  { key: 'allow-flight',        label: 'Allow Flight',             type: 'boolean' },
-  { key: 'allow-nether',        label: 'Allow Nether',             type: 'boolean' },
-  { key: 'spawn-protection',    label: 'Spawn Protection Radius',  type: 'number', min: 0, max: 100 },
-  { key: 'view-distance',       label: 'View Distance (chunks)',   type: 'number', min: 3, max: 32 },
-  { key: 'simulation-distance', label: 'Simulation Distance',      type: 'number', min: 3, max: 32 },
-  { key: 'spawn-monsters',      label: 'Spawn Monsters',           type: 'boolean' },
-  { key: 'spawn-animals',       label: 'Spawn Animals',            type: 'boolean' },
-  { key: 'spawn-npcs',          label: 'Spawn Villagers',          type: 'boolean' },
-  { key: 'enable-command-block',label: 'Command Blocks',           type: 'boolean' },
+  { group: 'general', key: 'motd',        label: 'Description', hint: 'Shown in the Minecraft server list', type: 'text', fallback: 'A Minecraft Server' },
+  { group: 'general', key: 'max-players', label: 'Max players', type: 'number', min: 1, max: 1000, fallback: '20' },
+  { group: 'general', key: 'difficulty',  label: 'Difficulty',  type: 'select', options: ['peaceful', 'easy', 'normal', 'hard'], fallback: 'easy' },
+  { group: 'general', key: 'gamemode',    label: 'Game mode',   type: 'select', options: ['survival', 'creative', 'adventure', 'spectator'], fallback: 'survival' },
+  { group: 'world',   key: 'pvp',                  label: 'PvP', hint: 'Players can hurt each other', type: 'boolean', fallback: 'true' },
+  { group: 'world',   key: 'allow-flight',         label: 'Allow flight', hint: 'Needed by some jetpack mods', type: 'boolean', fallback: 'false' },
+  { group: 'world',   key: 'allow-nether',         label: 'Nether', type: 'boolean', fallback: 'true' },
+  { group: 'world',   key: 'spawn-monsters',       label: 'Spawn monsters', type: 'boolean', fallback: 'true' },
+  { group: 'world',   key: 'spawn-animals',        label: 'Spawn animals', type: 'boolean', fallback: 'true' },
+  { group: 'world',   key: 'spawn-npcs',           label: 'Spawn villagers', type: 'boolean', fallback: 'true' },
+  { group: 'world',   key: 'enable-command-block', label: 'Command blocks', type: 'boolean', fallback: 'false' },
+  { group: 'world',   key: 'spawn-protection',     label: 'Spawn protection', hint: 'Radius in blocks', type: 'number', min: 0, max: 100, fallback: '16' },
+  { group: 'access',  key: 'online-mode', label: 'Online mode', hint: 'Check accounts with Mojang', type: 'boolean', fallback: 'true' },
+  { group: 'access',  key: 'white-list',  label: 'Whitelist',   hint: 'Only listed players can join', type: 'boolean', fallback: 'false' },
+  { group: 'performance', key: 'view-distance',       label: 'View distance', hint: 'In chunks', type: 'number', min: 3, max: 32, fallback: '10' },
+  { group: 'performance', key: 'simulation-distance', label: 'Simulation distance', hint: 'In chunks', type: 'number', min: 3, max: 32, fallback: '10' },
 ]
 
-let _serverProps = {}
-
-async function loadSettings(id) {
-  const form = document.getElementById('props-form')
-  if (!form) return
-  form.innerHTML = '<div class="settings-loading">Loading…</div>'
-  try {
-    _serverProps = await api('GET', `/api/instances/${id}/properties`) ?? {}
-    renderPropsForm(_serverProps)
-    loadRestartConfig(id)
-    loadJavaConfig(id)
-  } catch (e) {
-    form.innerHTML = `<div class="settings-loading">${esc(e.message)}</div>`
-  }
+// Matches the data-save attributes in index.html
+const SETTINGS_SECTIONS = {
+  props:   { load: loadProperties,    save: saveProperties,    needsRestart: true },
+  java:    { load: loadJavaConfig,    save: saveJavaConfig,    needsRestart: true },
+  restart: { load: loadRestartConfig, save: saveRestartConfig },
+  backup:  { load: loadBackupConfig,  save: saveBackupConfig },
+  alerts:  { load: loadAlertsConfig,  save: saveAlertsConfig },
 }
 
-function renderPropsForm(props) {
-  const form = document.getElementById('props-form')
-  form.innerHTML = SERVER_PROPS.map(def => {
-    const val = props[def.key] ?? ''
-    if (def.type === 'boolean') {
-      const checked = val === 'true' ? 'checked' : ''
-      return `<label class="prop-row prop-row-check">
-        <span class="prop-label">${esc(def.label)}</span>
-        <input type="checkbox" data-key="${esc(def.key)}" ${checked}>
-      </label>`
-    }
-    if (def.type === 'select') {
-      const opts = def.options.map(o => `<option ${o === val ? 'selected' : ''}>${o}</option>`).join('')
-      return `<label class="prop-row">
-        <span class="prop-label">${esc(def.label)}</span>
-        <select class="prop-select" data-key="${esc(def.key)}">${opts}</select>
-      </label>`
-    }
-    const extra = def.min != null ? `min="${def.min}" max="${def.max}"` : ''
-    return `<label class="prop-row">
-      <span class="prop-label">${esc(def.label)}</span>
-      <input type="${def.type}" class="prop-input" data-key="${esc(def.key)}" value="${esc(val)}" ${extra}>
-    </label>`
-  }).join('')
+let _settingsGroup = 'general'
+const _dirtySections = new Set()
+
+function settingsAreDirty() {
+  return _dirtySections.size > 0
 }
 
-async function saveProperties() {
-  if (!detailId) return
-  const form = document.getElementById('props-form')
-  const updates = {}
-  form.querySelectorAll('[data-key]').forEach(el => {
-    const key = el.dataset.key
-    if (el.type === 'checkbox') updates[key] = el.checked ? 'true' : 'false'
-    else updates[key] = el.value
+function clearSettingsDirty() {
+  _dirtySections.clear()
+  document.getElementById('save-bar').classList.add('hidden')
+}
+
+function markSettingsDirty(section) {
+  _dirtySections.add(section)
+  document.getElementById('save-msg').textContent = 'Unsaved changes'
+  document.getElementById('save-bar').classList.remove('hidden')
+}
+
+window.addEventListener('DOMContentLoaded', () => {
+  document.querySelector('.settings-body').addEventListener('input', e => {
+    const section = e.target.closest('[data-save]')?.dataset.save
+    if (section) markSettingsDirty(section)
   })
+})
+
+function showSettingsGroup(group) {
+  _settingsGroup = group
+  document.querySelectorAll('#settings-nav [data-group]').forEach(b => b.classList.toggle('active', b.dataset.group === group))
+  document.querySelectorAll('.settings-body > [data-group]').forEach(s => s.classList.toggle('hidden', s.dataset.group !== group))
+  document.querySelector('#settings-nav .active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+}
+
+function loadSettings(id) {
+  clearSettingsDirty()
+  for (const name of Object.keys(SETTINGS_SECTIONS)) loadSettingsSection(id, name)
+  loadDiskUsage(id)
+  loadSchedules(id)
+}
+
+// A section can't be edited until its values are in; saving would overwrite them with blanks
+async function loadSettingsSection(id, name) {
+  const cards = document.querySelectorAll(`[data-save="${name}"]`)
+  cards.forEach(card => { card.inert = true })
   try {
-    await api('POST', `/api/instances/${detailId}/properties`, updates)
-    showSettingsMsg('props-msg', 'Properties saved.', 'success')
+    await SETTINGS_SECTIONS[name].load(id)
+    if (detailId === id) cards.forEach(card => { card.inert = false })
   } catch (e) {
-    showSettingsMsg('props-msg', e.message, 'error')
+    if (detailId === id) showToast('Couldn\'t load some settings', e.message, 'error')
   }
+}
+
+function discardSettings() {
+  loadSettings(detailId)
+}
+
+/** The first invalid field among the sections about to be saved, after opening its group. */
+function findInvalidSetting() {
+  for (const name of _dirtySections) {
+    const field = document.querySelector(`[data-save="${name}"] input:invalid`)
+    if (!field) continue
+    showSettingsGroup(field.closest('[data-group]').dataset.group)
+    return field
+  }
+  return null
+}
+
+async function saveSettings() {
+  const invalid = findInvalidSetting()
+  if (invalid) { invalid.reportValidity(); return }
+
+  const id  = detailId
+  const btn = document.getElementById('btn-save-settings')
+  const warnings = [], errors = []
+  let needsRestart = false
+  btn.disabled = true
+  for (const name of [..._dirtySections]) {
+    const section = SETTINGS_SECTIONS[name]
+    // Edits made while this is being saved mark the section again
+    _dirtySections.delete(name)
+    try {
+      const warning = await section.save(id)
+      if (warning) warnings.push(warning)
+      if (section.needsRestart) needsRestart = true
+    } catch (e) {
+      _dirtySections.add(name)
+      errors.push(e.message)
+    }
+  }
+  btn.disabled = false
+
+  if (errors.length) document.getElementById('save-msg').textContent = `Couldn't save: ${errors.join(' ')}`
+  else if (!settingsAreDirty()) clearSettingsDirty()
+  if (warnings.length) showToast('Saved, but check this', warnings.join(' '), 'warning', 12000)
+  else if (!errors.length) {
+    const isUp = instances.has(id) && !isStopped(instances.get(id))
+    showToast('Settings saved', needsRestart && isUp ? 'Restart the server to apply them.' : '', 'success')
+  }
+}
+
+async function loadProperties(id) {
+  const forms = document.querySelectorAll('[data-props]')
+  forms.forEach(form => { form.innerHTML = '<p class="empty-note">Loading…</p>' })
+  try {
+    const props = await api('GET', `/api/instances/${id}/properties`) ?? {}
+    if (detailId !== id) return
+    forms.forEach(form => {
+      form.innerHTML = SERVER_PROPS.filter(def => def.group === form.dataset.props).map(def => propRowHTML(def, props[def.key])).join('')
+    })
+  } catch {
+    if (detailId === id) forms.forEach(form => { form.innerHTML = '<p class="empty-note">These options appear after the server has started once.</p>' })
+  }
+}
+
+function propRowHTML(def, saved) {
+  const isMissing = saved === undefined || (saved === '' && def.type !== 'text')
+  const value = isMissing ? def.fallback : saved
+  const hint  = [def.hint, isMissing ? 'Not set, Minecraft\'s default is shown' : null].filter(Boolean).join('. ')
+  const attrs = `data-key="${esc(def.key)}" data-initial="${esc(value)}"`
+  let control
+  if (def.type === 'boolean') {
+    control = `<input type="checkbox" ${attrs} ${value === 'true' ? 'checked' : ''}>`
+  } else if (def.type === 'select') {
+    // Keep a value MSM doesn't know, such as the numbers old Minecraft versions use
+    const options = def.options.includes(value) ? def.options : [value, ...def.options]
+    control = `<select ${attrs}>${options.map(o => `<option value="${esc(o)}" ${o === value ? 'selected' : ''}>${esc(o[0].toUpperCase() + o.slice(1))}</option>`).join('')}</select>`
+  } else {
+    const limits = def.type === 'number' ? `min="${def.min}" max="${def.max}" required` : ''
+    control = `<input type="${def.type}" ${attrs} value="${esc(value)}" ${limits}>`
+  }
+  return `<label class="prop-row ${def.type === 'boolean' ? 'prop-row-check' : ''} ${def.type === 'text' ? 'prop-row-wide' : ''}">
+    <span class="prop-label">${esc(def.label)}${hint ? `<span class="prop-hint">${esc(hint)}</span>` : ''}</span>${control}
+  </label>`
+}
+
+// Sends only what was changed, so options missing from server.properties stay at Minecraft's default
+async function saveProperties(id) {
+  const fields  = [...document.querySelectorAll('[data-props] [data-key]')]
+  const current = el => el.type === 'checkbox' ? String(el.checked) : el.value
+  const changed = fields.filter(el => current(el) !== el.dataset.initial)
+  if (!changed.length) return
+  const updates = Object.fromEntries(changed.map(el => [el.dataset.key, current(el)]))
+  await api('POST', `/api/instances/${id}/properties`, updates)
+  changed.forEach(el => { el.dataset.initial = updates[el.dataset.key] })
 }
 
 async function loadRestartConfig(id) {
-  const inst = instances.get(id)
-  if (!inst) return
-  // Restart config comes from the instance info if we expose it, else we just use defaults
-  // We'll do a GET /api/instances/{id} to get current config
-  try {
-    const list = await api('GET', '/api/instances')
-    const fresh = list?.find(i => i.id === id)
-    if (fresh) instances.set(id, fresh)
-  } catch { /* silent */ }
+  const cfg = await api('GET', `/api/instances/${id}/restart-config`)
+  if (detailId !== id) return
+  document.getElementById('cfg-auto-restart').checked = cfg.auto_restart
+  document.getElementById('cfg-max-attempts').value   = cfg.max_attempts
+  document.getElementById('cfg-delay-secs').value     = cfg.delay_secs
+  document.getElementById('cfg-schedule').value       = cfg.schedule ?? ''
+  document.getElementById('cfg-warning-secs').value   = cfg.warning_secs
 }
 
-async function saveRestartConfig() {
-  if (!detailId) return
-  const body = {
+async function saveRestartConfig(id) {
+  await api('POST', `/api/instances/${id}/restart-config`, {
     auto_restart:  document.getElementById('cfg-auto-restart').checked,
     max_attempts:  parseInt(document.getElementById('cfg-max-attempts').value, 10),
     delay_secs:    parseInt(document.getElementById('cfg-delay-secs').value, 10),
     schedule:      document.getElementById('cfg-schedule').value.trim() || null,
     warning_secs:  parseInt(document.getElementById('cfg-warning-secs').value, 10),
-  }
-  try {
-    await api('POST', `/api/instances/${detailId}/restart-config`, body)
-    showSettingsMsg('restart-cfg-msg', 'Restart settings saved.', 'success')
-  } catch (e) {
-    showSettingsMsg('restart-cfg-msg', e.message, 'error')
-  }
+  })
 }
 
 // ─── Java config ──────────────────────────────────────────────────────────────
 
 function recommendedJava(mcVersion) {
   const parts = (mcVersion || '').split('.')
+  if (parts[0] !== '1') return 25   // year-based versions (26.1+)
   const minor = parseInt(parts[1] || '21', 10)
   const patch = parseInt(parts[2] || '0', 10)
   if (minor <= 16) return 8
@@ -3049,10 +3342,10 @@ function recommendedJava(mcVersion) {
 async function loadJavaConfig(id) {
   const inst = instances.get(id)
   const currentPath = inst?.java_path ?? null
-  const reqJava = recommendedJava(inst?.minecraft_version)
+  const version = inst?.minecraft_version ?? ''
 
   const noteEl = document.getElementById('java-required-note')
-  if (noteEl) noteEl.textContent = `Required: Java ${reqJava}`
+  if (noteEl) noteEl.textContent = `Minecraft ${version} needs Java ${recommendedJava(version)}`
 
   const ramEl = document.getElementById('cfg-max-ram')
   if (ramEl) ramEl.value = inst?.max_ram_mb ? +(inst.max_ram_mb / 1024).toFixed(2) : ''
@@ -3106,8 +3399,8 @@ function onJavaSelectChange() {
   row.classList.toggle('hidden', val !== '__custom__')
 }
 
-async function saveJavaConfig() {
-  if (!detailId) return
+/** Returns a warning when the saved memory limit won't take effect. */
+async function saveJavaConfig(id) {
   const select = document.getElementById('cfg-java-select')
   let javaPath = select.value
   if (javaPath === '__custom__') {
@@ -3119,16 +3412,14 @@ async function saveJavaConfig() {
   const ramGb = parseFloat(document.getElementById('cfg-max-ram').value)
   const maxRamMb = ramGb > 0 ? Math.round(ramGb * 1024) : null
 
-  try {
-    const res = await api('POST', `/api/instances/${detailId}/java-config`, { java_path: javaPath, max_ram_mb: maxRamMb })
-    // Update local cache so the hint stays correct without a full reload
-    const inst = instances.get(detailId)
-    if (inst) { inst.java_path = javaPath; inst.max_ram_mb = maxRamMb }
-    if (res?.warning) showSettingsMsg('java-cfg-msg', `Saved, but ${res.warning}`, 'error')
-    else showSettingsMsg('java-cfg-msg', 'Java settings saved.', 'success')
-  } catch (e) {
-    showSettingsMsg('java-cfg-msg', e.message, 'error')
+  const res = await api('POST', `/api/instances/${id}/java-config`, { java_path: javaPath, max_ram_mb: maxRamMb })
+  const inst = instances.get(id)
+  if (inst) {
+    inst.java_path  = javaPath
+    inst.max_ram_mb = maxRamMb
+    if (detailId === id) refreshTiles(inst)
   }
+  return res?.warning
 }
 
 const _settingsMsgTimers = {}
@@ -3408,22 +3699,21 @@ function onUpdateFailed(instanceId, error) {
 }
 
 // ─── Toasts ───────────────────────────────────────────────────────────────────
-function showToast(title, msg, type = 'info', duration = 5000) {
+function showToast(title, msg, type = 'info', duration = type === 'error' ? 10000 : 5000) {
   const container = document.getElementById('toast-container')
   if (!container) return
   const id = ++_toastId
-  const icons = { success: '✓', warning: '⚠', error: '✕', info: '◈' }
+  const icons = { success: 'check', warning: 'warning', error: 'warning', info: 'bell' }
   const el = document.createElement('div')
   el.className = `toast toast-${type}`
   el.id = `toast-${id}`
   el.innerHTML = `
-    <span class="toast-icon">${icons[type] ?? '●'}</span>
+    <span class="toast-icon">${icon(icons[type])}</span>
     <div class="toast-body">
       <div class="toast-title">${esc(title)}</div>
       ${msg ? `<div class="toast-msg">${esc(msg)}</div>` : ''}
     </div>
-    <button class="toast-close" onclick="dismissToast(${id})" type="button">✕</button>
-    <div class="toast-progress" style="animation-duration:${duration}ms"></div>`
+    <button class="toast-close" onclick="dismissToast(${id})" type="button" aria-label="Dismiss">${icon('close')}</button>`
   container.appendChild(el)
   setTimeout(() => dismissToast(id), duration)
 }
@@ -3439,30 +3729,30 @@ function dismissToast(id) {
 function toggleMacros() {
   macrosOpen = !macrosOpen
   document.getElementById('macros-panel')?.classList.toggle('hidden', !macrosOpen)
-  document.getElementById('btn-macros')?.classList.toggle('active', macrosOpen)
+  document.getElementById('btn-macros').textContent = macrosOpen ? 'Done' : 'Edit quick commands'
   if (macrosOpen) renderMacros()
 }
 
+function renderMacroChips() {
+  document.getElementById('macro-chips').innerHTML = cmdMacros.map((m, i) =>
+    `<button type="button" class="chip" onclick="runMacro(${i})" title="${esc(m.cmd)}">${esc(m.name)}</button>`).join('')
+}
+window.addEventListener('DOMContentLoaded', renderMacroChips)
+
 function renderMacros() {
-  const panel = document.getElementById('macros-panel')
-  if (!panel) return
-  const listHTML = cmdMacros.length
-    ? cmdMacros.map((m, i) => `
-        <div class="macro-row" onclick="runMacro(${i})">
-          <span class="macro-name">${esc(m.name)}</span>
-          <span class="macro-cmd">${esc(m.cmd)}</span>
-          <button class="macro-del" onclick="event.stopPropagation();deleteMacro(${i})" type="button" title="Delete">✕</button>
-        </div>`).join('')
-    : '<div class="macros-empty">No macros yet. Add one below.</div>'
-  panel.innerHTML = `
-    <div class="macros-panel-header"><span>MACROS</span></div>
-    <div class="macros-list">${listHTML}</div>
+  renderMacroChips()
+  document.getElementById('macros-panel').innerHTML = `
+    <div class="rows">${cmdMacros.map((m, i) => `
+      <div class="row">
+        <div class="row-main"><div class="row-title">${esc(m.name)}</div><div class="row-sub"><code>${esc(m.cmd)}</code></div></div>
+        <button class="btn-icon" onclick="deleteMacro(${i})" type="button" aria-label="Delete ${esc(m.name)}">${icon('close')}</button>
+      </div>`).join('') || '<p class="empty-note">Save commands you use often and run them with one tap.</p>'}</div>
     <div class="macros-add-row">
-      <input id="macro-name-input" type="text" placeholder="Name" autocomplete="off" maxlength="24"
+      <input id="macro-name-input" type="text" placeholder="Name" aria-label="Name" autocomplete="off" maxlength="24"
              onkeydown="if(event.key==='Enter')saveMacro()">
-      <input id="macro-cmd-input" type="text" placeholder="Command" autocomplete="off"
+      <input id="macro-cmd-input" type="text" placeholder="Command" aria-label="Command" autocomplete="off"
              onkeydown="if(event.key==='Enter')saveMacro()">
-      <button class="btn-add-macro" onclick="saveMacro()" type="button">+</button>
+      <button class="btn-outline" onclick="saveMacro()" type="button">Add</button>
     </div>`
 }
 
@@ -3484,7 +3774,7 @@ function deleteMacro(index) {
 function runMacro(index) {
   const m = cmdMacros[index]
   if (!m || !detailId) return
-  api('POST', `/api/instances/${detailId}/cmd`, { command: m.cmd }).catch(() => {})
+  api('POST', `/api/instances/${detailId}/cmd`, { command: m.cmd }).catch(e => showActionError(detailId, e.message))
 }
 
 // ─── Disk usage ───────────────────────────────────────────────────────────────
@@ -3492,12 +3782,12 @@ async function loadDiskUsage(id) {
   if (!id) return
   const el = document.getElementById('disk-usage-content')
   if (!el) return
-  el.innerHTML = '<div class="settings-loading">Computing…</div>'
+  el.innerHTML = '<div class="empty-note">Computing…</div>'
   try {
     const data = await api('GET', `/api/instances/${id}/disk-usage`)
     renderDiskUsage(data)
   } catch (e) {
-    el.innerHTML = `<div class="settings-loading">${esc(e.message)}</div>`
+    el.innerHTML = `<div class="empty-note">${esc(e.message)}</div>`
   }
 }
 
@@ -3532,74 +3822,57 @@ function setStatsWindow(w) {
 
 async function loadStats(id) {
   if (!id) return
-  document.getElementById('stats-summary').innerHTML = '<span class="stats-label">Loading…</span>'
+  const window = statsWindow
   try {
     const [data, players] = await Promise.all([
-      api('GET', `/api/instances/${id}/metrics?window=${statsWindow}`),
-      api('GET', `/api/instances/${id}/player-stats?window=${statsWindow}`),
+      api('GET', `/api/instances/${id}/metrics?window=${window}`),
+      api('GET', `/api/instances/${id}/player-stats?window=${window}`),
     ])
+    if (detailId !== id || statsWindow !== window) return
     renderStats(data)
     renderPlayerStats(players)
   } catch (e) {
-    document.getElementById('stats-summary').innerHTML = `<span class="stats-label">${esc(e.message)}</span>`
+    if (detailId === id) document.getElementById('stats-summary').textContent = e.message
   }
 }
 
 function renderStats(data) {
   const { metrics, events, summary } = data
 
-  // Summary chips
-  const uptimeCls = summary.uptime_pct >= 90 ? 'good' : summary.uptime_pct >= 60 ? 'warn' : 'bad'
-  const tpsCls    = !summary.avg_tps ? '' : summary.avg_tps >= 18 ? 'good' : summary.avg_tps >= 12 ? 'warn' : 'bad'
-  const crashCls  = summary.crash_count === 0 ? 'good' : summary.crash_count <= 2 ? 'warn' : 'bad'
+  const crashes = summary.crash_count
+  document.getElementById('stats-summary').innerHTML = [
+    `Up <b>${summary.uptime_pct.toFixed(0)}%</b> of the time`,
+    summary.avg_tps != null && `average <b>${summary.avg_tps.toFixed(1)}</b> TPS`,
+    `peak <b>${summary.peak_players}</b> ${summary.peak_players === 1 ? 'player' : 'players'}`,
+    `<b class="${crashes ? 'bad' : ''}">${crashes}</b> ${crashes === 1 ? 'crash' : 'crashes'}`,
+  ].filter(Boolean).map(part => `<span>${part}</span>`).join('')
 
-  document.getElementById('stats-summary').innerHTML = `
-    <div class="stat-chip">
-      <span class="stat-chip-label">Uptime</span>
-      <span class="stat-chip-value ${uptimeCls}">${summary.uptime_pct.toFixed(1)}%</span>
-    </div>
-    <div class="stat-chip">
-      <span class="stat-chip-label">Avg TPS</span>
-      <span class="stat-chip-value ${tpsCls}">${summary.avg_tps != null ? summary.avg_tps.toFixed(1) : '—'}</span>
-    </div>
-    <div class="stat-chip">
-      <span class="stat-chip-label">Avg RAM</span>
-      <span class="stat-chip-value">${summary.avg_ram_mb != null ? Math.round(summary.avg_ram_mb) + ' MB' : '—'}</span>
-    </div>
-    <div class="stat-chip">
-      <span class="stat-chip-label">Peak Players</span>
-      <span class="stat-chip-value">${summary.peak_players}</span>
-    </div>
-    <div class="stat-chip">
-      <span class="stat-chip-label">Crashes</span>
-      <span class="stat-chip-value ${crashCls}">${summary.crash_count}</span>
-    </div>`
-
-  if (metrics.length === 0) {
-    document.querySelector('.stats-charts').innerHTML = '<div class="stats-no-data">No metrics recorded yet — data appears after the server runs for ~1 minute.</div>'
-    document.getElementById('stats-events').innerHTML = ''
-    return
-  }
+  const hasMetrics = metrics.length > 0
+  document.getElementById('stats-no-data').classList.toggle('hidden', hasMetrics)
+  document.getElementById('stats-charts').classList.toggle('hidden', !hasMetrics)
+  renderEvents(events)
+  if (!hasMetrics) return
 
   const labels = metrics.map(m => fmtChartTime(m.ts))
-
-  renderChart('chart-tps',     labels, metrics.map(m => m.tps),     'TPS',       '#4ade80', 20)
-  renderChart('chart-ram',     labels, metrics.map(m => m.ram_mb),  'RAM (MB)',  '#60a5fa', null)
-  renderChart('chart-players', labels, metrics.map(m => m.players), 'Players',   '#f472b6', null)
-  renderChart('chart-cpu',     labels, metrics.map(m => m.cpu_pct), 'CPU %',     '#a78bfa', 100)
-
-  // Events list
-  const evEl = document.getElementById('stats-events')
-  if (events.length === 0) {
-    evEl.innerHTML = ''
-  } else {
-    evEl.innerHTML = events.map(e =>
-      `<span class="stats-event-tag ${esc(e.event)}">${fmtChartTime(e.ts)} — ${esc(e.event)}</span>`
-    ).join('')
-  }
+  renderChart('chart-tps',     labels, metrics.map(m => m.tps),     'TPS',        '#5fd38d', 20)
+  renderChart('chart-ram',     labels, metrics.map(m => m.ram_mb == null ? null : +(m.ram_mb / 1024).toFixed(2)), 'Memory, GB', '#8db7e8', null)
+  renderChart('chart-players', labels, metrics.map(m => m.players), 'Players',    '#f3b95f', null, { precision: 0 })
+  renderChart('chart-cpu',     labels, metrics.map(m => m.cpu_pct), 'CPU, %',     '#c9a2ef', 100)
 }
 
-function renderChart(canvasId, labels, rawData, label, color, suggestedMax) {
+const RECENT_EVENTS = 6
+const EVENT_LABELS  = { started: 'Server started', stopped: 'Server stopped', crashed: 'Server crashed' }
+
+function renderEvents(events) {
+  const latest = [...events].sort((a, b) => b.ts - a.ts).slice(0, RECENT_EVENTS)
+  document.getElementById('stats-events').innerHTML = latest.map(e => `
+    <div class="row row-compact">
+      <div class="row-main"><div class="row-title ${e.event === 'crashed' ? 'bad' : ''}">${esc(EVENT_LABELS[e.event] ?? e.event)}</div>
+      <div class="row-sub">${esc(fmtDate(e.ts))}</div></div>
+    </div>`).join('') || '<p class="empty-note">Nothing in this period.</p>'
+}
+
+function renderChart(canvasId, labels, rawData, label, color, suggestedMax, yTicks = {}) {
   // Destroy old chart instance if it exists
   if (_charts[canvasId]) { _charts[canvasId].destroy() }
 
@@ -3635,23 +3908,23 @@ function renderChart(canvasId, labels, rawData, label, color, suggestedMax) {
         tooltip: {
           mode: 'index',
           intersect: false,
-          backgroundColor: 'rgba(20,20,28,.9)',
-          titleColor: '#94a3b8',
-          bodyColor: '#e2e8f0',
-          borderColor: '#2d3748',
+          backgroundColor: '#161719',
+          titleColor: '#b4b7bb',
+          bodyColor: '#f1f1ef',
+          borderColor: '#36393e',
           borderWidth: 1,
         },
       },
       scales: {
         x: {
-          ticks: { color: '#64748b', maxTicksLimit: 8, font: { size: 10 } },
-          grid:  { color: 'rgba(255,255,255,.04)' },
+          ticks: { color: '#b4b7bb', maxTicksLimit: 5, maxRotation: 0, font: { size: 12 } },
+          grid:  { color: 'rgba(255,255,255,.07)' },
         },
         y: {
           min: 0,
           suggestedMax: suggestedMax || undefined,
-          ticks: { color: '#64748b', font: { size: 10 } },
-          grid:  { color: 'rgba(255,255,255,.04)' },
+          ticks: { color: '#b4b7bb', font: { size: 12 }, ...yTicks },
+          grid:  { color: 'rgba(255,255,255,.07)' },
         },
       },
     }
@@ -3678,14 +3951,8 @@ function hexToRgba(hex, alpha) {
 function renderPlayerStats(data) {
   const el = document.getElementById('stats-players')
   if (!el) return
-  if (!data || data.stats.length === 0) { el.innerHTML = ''; return }
+  if (!data || data.stats.length === 0) { el.innerHTML = '<p class="empty-note">Nobody has played in this period.</p>'; return }
 
-  function fmtDur(secs) {
-    if (!secs) return '—'
-    const h = Math.floor(secs / 3600)
-    const m = Math.floor((secs % 3600) / 60)
-    return h > 0 ? `${h}h ${m}m` : `${m}m`
-  }
   function fmtTs(ts) {
     return new Date(ts * 1000).toLocaleDateString()
   }
@@ -3694,67 +3961,49 @@ function renderPlayerStats(data) {
     <tr>
       <td class="stats-player-name">${esc(s.player)}</td>
       <td>${s.sessions}</td>
-      <td>${fmtDur(s.total_secs)}</td>
+      <td>${s.total_secs ? fmtDuration(s.total_secs) : '–'}</td>
       <td>${fmtTs(s.last_seen)}</td>
     </tr>`).join('')
 
   el.innerHTML = `
-    <div class="stats-players-header">Player Activity</div>
     <table class="stats-player-table">
-      <thead><tr><th>Player</th><th>Sessions</th><th>Total Time</th><th>Last Seen</th></tr></thead>
+      <thead><tr><th>Player</th><th>Sessions</th><th>Time</th><th>Last seen</th></tr></thead>
       <tbody>${rows}</tbody>
     </table>`
 }
 
-// ─── Alerts config ────────────────────────────────────────────────────────────
+// ─── Backup and alert settings ────────────────────────────────────────────────────────────
 
 async function loadBackupConfig(id) {
-  if (!id) return
-  try {
-    const data = await api('GET', `/api/instances/${id}/backup-config`)
-    document.getElementById('backup-enabled').checked    = !!data.enabled
-    document.getElementById('backup-schedule').value     = data.schedule ?? ''
-    document.getElementById('backup-keep').value         = data.keep_count ?? 10
-    document.getElementById('backup-world-only').checked = !!data.world_only
-  } catch { /* silent */ }
+  const data = await api('GET', `/api/instances/${id}/backup-config`)
+  if (detailId !== id) return
+  document.getElementById('backup-enabled').checked    = !!data.enabled
+  document.getElementById('backup-schedule').value     = data.schedule ?? ''
+  document.getElementById('backup-keep').value         = data.keep_count ?? 10
+  document.getElementById('backup-world-only').checked = !!data.world_only
 }
 
-async function saveBackupConfig() {
-  if (!detailId) return
-  const body = {
+async function saveBackupConfig(id) {
+  await api('POST', `/api/instances/${id}/backup-config`, {
     enabled:    document.getElementById('backup-enabled').checked,
     schedule:   document.getElementById('backup-schedule').value.trim() || null,
-    keep_count: parseInt(document.getElementById('backup-keep').value) || 10,
+    keep_count: parseInt(document.getElementById('backup-keep').value, 10),
     world_only: document.getElementById('backup-world-only').checked,
-  }
-  const msg = document.getElementById('backup-cfg-msg')
-  try {
-    await api('POST', `/api/instances/${detailId}/backup-config`, body)
-    msg.textContent = 'Saved'
-    msg.style.color = 'var(--green)'
-    msg.classList.remove('hidden')
-    setTimeout(() => msg.classList.add('hidden'), 2000)
-  } catch {
-    msg.textContent = 'Failed to save'
-    msg.style.color = 'var(--red)'
-    msg.classList.remove('hidden')
-  }
+  })
+  fetchBackupConfig(id)
 }
 
 async function loadAlertsConfig(id) {
-  if (!id) return
-  try {
-    const data = await api('GET', `/api/instances/${id}/alerts-config`)
-    document.getElementById('alert-enabled').checked = !!data.enabled
-    document.getElementById('alert-tps-min').value = data.tps_min ?? 15
-    document.getElementById('alert-tps-consecutive').value = data.tps_consecutive ?? 3
-    document.getElementById('alert-ram-pct').value = data.ram_pct_max ?? 90
-    document.getElementById('alert-max-ram').value = data.max_ram_mb ?? 0
-  } catch { /* silent */ }
+  const data = await api('GET', `/api/instances/${id}/alerts-config`)
+  if (detailId !== id) return
+  document.getElementById('alert-enabled').checked = !!data.enabled
+  document.getElementById('alert-tps-min').value = data.tps_min ?? 15
+  document.getElementById('alert-tps-consecutive').value = data.tps_consecutive ?? 3
+  document.getElementById('alert-ram-pct').value = data.ram_pct_max ?? 90
+  document.getElementById('alert-max-ram').value = data.max_ram_mb ?? 0
 }
 
-async function saveAlertsConfig() {
-  if (!detailId) return
+async function saveAlertsConfig(id) {
   const body = {
     enabled:          document.getElementById('alert-enabled').checked,
     tps_min:          parseFloat(document.getElementById('alert-tps-min').value),
@@ -3762,12 +4011,7 @@ async function saveAlertsConfig() {
     ram_pct_max:      parseInt(document.getElementById('alert-ram-pct').value, 10),
     max_ram_mb:       parseInt(document.getElementById('alert-max-ram').value, 10) || 0,
   }
-  try {
-    await api('POST', `/api/instances/${detailId}/alerts-config`, body)
-    showSettingsMsg('alerts-cfg-msg', 'Alert settings saved.', 'success')
-  } catch (e) {
-    showSettingsMsg('alerts-cfg-msg', e.message, 'error')
-  }
+  await api('POST', `/api/instances/${id}/alerts-config`, body)
 }
 
 // ─── Scheduled commands ───────────────────────────────────────────────────────
@@ -3785,15 +4029,11 @@ function renderSchedules(list) {
   if (!el) return
   if (!list || list.length === 0) { el.innerHTML = ''; return }
   el.innerHTML = list.map(s => `
-    <div class="schedule-item">
-      <span class="schedule-item-name">${esc(s.name)}</span>
-      <span class="schedule-item-cmd">${esc(s.command)}</span>
-      <span class="schedule-item-interval">every ${fmtInterval(s.interval_secs)}</span>
-      <label class="schedule-item-toggle" title="Enable/disable">
-        <input type="checkbox" ${s.enabled ? 'checked' : ''}
-          onchange="toggleSchedule(${jsArg(s.name)}, this.checked, ${s.interval_secs}, ${jsArg(s.command)})">
-      </label>
-      <button class="schedule-item-del" onclick="deleteSchedule(${jsArg(s.name)})" title="Delete">✕</button>
+    <div class="row">
+      <div class="row-main"><div class="row-title">${esc(s.name)}</div><div class="row-sub"><code>${esc(s.command)}</code> every ${fmtInterval(s.interval_secs)}</div></div>
+      <input type="checkbox" ${s.enabled ? 'checked' : ''} aria-label="${esc(s.name)} enabled"
+        onchange="toggleSchedule(${jsArg(s.name)}, this.checked, ${s.interval_secs}, ${jsArg(s.command)})">
+      <button class="btn-icon" onclick="deleteSchedule(${jsArg(s.name)})" aria-label="Delete ${esc(s.name)}">${icon('close')}</button>
     </div>`).join('')
 }
 
@@ -3845,50 +4085,110 @@ async function deleteSchedule(name) {
   }
 }
 
-// ─── Action helpers ───────────────────────────────────────────────────────────
-// Starts an instance. If another one is running, asks first and then switches:
-// the running instance is stopped gracefully before this one starts.
-// Returns false if the user cancelled.
+// ─── Starting, stopping, switching ────────────────────────────────────────────
+function describeOnlinePlayers(inst) {
+  const count = inst.players?.length ?? 0
+  if (!count) return 'Nobody is online.'
+  return `${count} ${count === 1 ? 'player' : 'players'} will be disconnected: ${inst.players.join(', ')}.`
+}
+
+function showActionError(id, message) {
+  showToast(instances.get(id)?.display_name ?? id, message, 'error')
+}
+
+// Only one server can run, so starting a second one means switching to it
 async function doStart(id) {
-  const running = [...instances.values()].find(i => i.id !== id && (i.status === 'running' || i.status === 'starting'))
-  if (running) {
-    const target  = instances.get(id)
-    const players = running.players?.length
-      ? `\n\n${running.players.length} player(s) online: ${running.players.join(', ')}`
-      : ''
-    const msg = `"${running.display_name || running.id}" is currently running.${players}\n\n` +
-                `Stop it and start "${target?.display_name || id}"?`
-    if (!confirm(msg)) return false
-  }
+  const running = activeInstance()
+  if (running && running.id !== id) return doSwitch(running, instances.get(id))
   try {
-    await api('POST', `/api/instances/${id}/${running ? 'switch' : 'start'}`)
+    await api('POST', `/api/instances/${id}/start`)
   } catch (err) {
-    showCardError(id, err.message)
-    if (detailId === id) setDetailError(err.message)
+    showActionError(id, err.message)
   }
-  return true
+}
+
+async function doSwitch(from, to) {
+  const isConfirmed = await askConfirm({
+    title: `Switch to ${to.display_name}?`,
+    body: `${from.display_name} is saved and stopped first. ${describeOnlinePlayers(from)}`,
+    action: 'Switch',
+  })
+  if (isConfirmed) runPowerChange({ title: `Switching to ${to.display_name}`, from, to, path: `/api/instances/${to.id}/switch` })
+}
+
+async function doRestart(id) {
+  const inst = instances.get(id)
+  const isConfirmed = await askConfirm({
+    title: `Restart ${inst.display_name}?`,
+    body: `The world is saved first. ${describeOnlinePlayers(inst)}`,
+    action: 'Restart',
+  })
+  if (isConfirmed) runPowerChange({ title: `Restarting ${inst.display_name}`, from: inst, to: inst, path: `/api/instances/${id}/restart` })
 }
 
 async function doStop(id) {
   const inst = instances.get(id)
-  if (inst?.players?.length) {
-    const names = inst.players.join(', ')
-    if (!confirm(`${inst.players.length} player(s) currently online: ${names}\n\nStop the server anyway?`)) return
-  }
+  const isConfirmed = await askConfirm({
+    title: `Stop ${inst.display_name}?`,
+    body: `The world is saved first. ${describeOnlinePlayers(inst)}`,
+    action: 'Stop server',
+    isDanger: true,
+  })
+  if (!isConfirmed) return
   try {
     await api('POST', `/api/instances/${id}/stop`)
   } catch (err) {
-    showCardError(id, err.message)
-    if (detailId === id) setDetailError(err.message)
+    showActionError(id, err.message)
   }
 }
 
-function showCardError(id, msg) {
-  const el = document.getElementById('card-error-' + id)
-  if (!el) return
-  el.textContent = msg
-  el.classList.remove('hidden')
-  setTimeout(() => el.classList.add('hidden'), 5000)
+// Progress of a switch or restart, followed through the servers' status events
+const POWER_STOPPING = 0, POWER_STARTING = 1, POWER_DONE = 2
+let _power = null   // { title, fromId, toId, steps, step, hasStarted, error }
+
+async function runPowerChange({ title, from, to, path }) {
+  const power = _power = {
+    title, fromId: from.id, toId: to.id, step: POWER_STOPPING, hasStarted: false, error: null,
+    steps: [`Saving and stopping ${from.display_name}`, `Starting ${to.display_name}`, 'Ready to join'],
+  }
+  renderPowerDialog()
+  document.getElementById('power-dialog').showModal()
+  try {
+    await api('POST', path)
+  } catch (err) {
+    power.error = err.message
+    if (_power !== power) return
+    renderPowerDialog()
+    if (!document.getElementById('power-dialog').open) showActionError(to.id, err.message)
+  }
+}
+
+function onPowerStatus(id, status) {
+  const power = _power
+  if (!power || power.error || power.step === POWER_DONE) return
+  const isDown = status === 'stopped' || status === 'crashed'
+  if (power.step === POWER_STOPPING && id === power.fromId && isDown) {
+    power.step = POWER_STARTING
+  } else if (power.step === POWER_STARTING && id === power.toId) {
+    if (status === 'starting') power.hasStarted = true
+    if (status === 'running') power.step = POWER_DONE
+    if (isDown && power.hasStarted) power.error = 'The server stopped while starting. Check the console for the reason.'
+  }
+  renderPowerDialog()
+}
+
+function renderPowerDialog() {
+  const { title, steps, step, error } = _power
+  const isFinished = error || step === POWER_DONE
+  document.getElementById('power-dialog').innerHTML = `
+    <h2>${esc(title)}</h2>
+    <ol class="steps">${steps.map((label, i) => {
+      const isDone = i < step || step === POWER_DONE
+      const state  = isDone ? 'done' : i > step ? '' : error ? 'failed' : 'current'
+      return `<li class="${state}"><span class="step-dot">${isDone ? icon('check') : state === 'failed' ? icon('close') : ''}</span>${esc(label)}</li>`
+    }).join('')}</ol>
+    ${error ? `<p class="error-msg">${esc(error)}</p>` : ''}
+    <form method="dialog" class="dialog-actions"><button class="btn-outline">${isFinished ? 'Close' : 'Hide'}</button></form>`
 }
 
 // ─── Utilities ────────────────────────────────────────────────────────────────
@@ -3920,7 +4220,7 @@ async function apiText(method, path, body) {
 }
 
 function statusLabel(s) {
-  return { running: 'RUNNING', stopped: 'STOPPED', starting: 'STARTING', stopping: 'STOPPING', crashed: 'CRASHED' }[s] ?? s.toUpperCase()
+  return { running: 'Running', stopped: 'Stopped', starting: 'Starting', stopping: 'Stopping', crashed: 'Crashed' }[s] ?? s
 }
 
 function logLevel(line) {
@@ -3954,6 +4254,13 @@ function fmtSize(bytes) {
   return bytes + ' B'
 }
 
+function fmtDuration(secs) {
+  const hours   = Math.floor(secs / 3600)
+  const minutes = Math.floor((secs % 3600) / 60)
+  if (hours >= 24) return `${Math.floor(hours / 24)} d ${hours % 24} h`
+  return hours > 0 ? `${hours} h ${minutes} min` : `${minutes} min`
+}
+
 function fmtDate(ts) {
   return new Date(ts * 1000).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' })
 }
@@ -3963,7 +4270,7 @@ function fmtDate(ts) {
 async function openDiscordNotifyModal() {
   const res = await fetch('/api/discord-notify')
   if (!res.ok) {
-    showToast('Discord is not configured in config.toml', 'error')
+    showToast('Discord isn\'t set up', 'Add a [discord] section to config.toml first.', 'warning')
     return
   }
   const cfg = await res.json()
@@ -4003,7 +4310,7 @@ async function saveDiscordNotify() {
   })
   if (res.ok) {
     closeDiscordNotifyModal()
-    showToast('Discord notification settings saved')
+    showToast('Discord notifications saved', '', 'success')
   } else {
     const msg = document.getElementById('discord-notify-msg')
     msg.textContent = 'Failed to save'

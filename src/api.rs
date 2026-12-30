@@ -14,7 +14,7 @@ use crate::{
     config::{data_dir, BackupConfig, DiscordNotifyConfig, InstanceConfig, InstanceMeta, RestartConfig, ServerConfig},
     datapack_mgr,
     datapack_mgr::{DatapackEntry, DatapackSearchHit, DatapackUpdate},
-    ftb, instance, instance_admin, mod_mgr, modpack, setup, whitelist,
+    ftb, instance, instance_admin, mod_mgr, modpack, restart, setup, whitelist,
     mod_mgr::{ModEntry, ModSearchHit, ModUpdate},
     whitelist::WhitelistEntry,
     state::{AppState, InstanceInfo, InstanceStatus, LogLine, WsEvent},
@@ -31,8 +31,9 @@ fn err(code: StatusCode, msg: impl ToString) -> (StatusCode, Json<ApiError>) {
     (code, Json(ApiError { error: msg.to_string() }))
 }
 
-/// Runs file work in its own task: a handler is dropped halfway when the browser disconnects,
-/// which would release the instance's file lock while files are still being moved.
+/// Runs work in its own task: a handler is dropped halfway when the browser disconnects,
+/// which would release the instance's file lock while files are still being moved, or leave
+/// a server stopped halfway through a switch or restart.
 async fn run_to_completion<T: Send + 'static>(
     work: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, String> {
@@ -149,10 +150,30 @@ pub async fn switch_instance(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> ApiResult<StatusCode> {
-    instance::switch_instance(state, &id)
+    run_to_completion(async move { instance::switch_instance(state, &id).await })
         .await
         .map(|_| StatusCode::ACCEPTED)
         .map_err(|e| err(StatusCode::BAD_REQUEST, e))
+}
+
+pub async fn restart_instance(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    run_to_completion(async move { restart::restart_now(&state, &id).await })
+        .await
+        .map(|_| StatusCode::ACCEPTED)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
+}
+
+/// The picture players see in their server list, if the server has one.
+pub async fn get_server_icon(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let path = server_path_of(&state, &id).await?.join("server-icon.png");
+    let png = tokio::fs::read(path).await.map_err(|_| err(StatusCode::NOT_FOUND, "This server has no icon"))?;
+    Ok(([(axum::http::header::CONTENT_TYPE, "image/png")], png))
 }
 
 #[derive(Deserialize)]
@@ -1531,6 +1552,17 @@ pub struct RestartConfigRequest {
     pub delay_secs: u64,
     pub schedule: Option<String>,
     pub warning_secs: u64,
+}
+
+pub async fn get_restart_config(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> ApiResult<Json<RestartConfig>> {
+    let instances = state.instances.read().await;
+    let inst = instances
+        .get(&id)
+        .ok_or_else(|| err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)))?;
+    Ok(Json(inst.config.restart.clone().unwrap_or_default()))
 }
 
 pub async fn update_restart_config(

@@ -3,402 +3,436 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#1c1d20">
   <title>MSM</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=DM+Sans:opsz,wght@9..40,300;9..40,400;9..40,500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 
-<!-- ═══════════════════════════════ DASHBOARD VIEW ═══ -->
-<div id="view-dashboard">
-  <header class="topbar">
-    <div class="topbar-inner">
-      <div class="wordmark">
-        <span class="logo">⬡</span>
-        <span class="app-name">MSM</span>
-        <span class="app-sub">Minecraft Server Manager</span>
-      </div>
-      <div class="topbar-right">
-        <div id="running-badge" class="running-badge hidden">
-          <span class="pulse-dot"></span>
-          <span id="running-name"></span>
-        </div>
-        <button class="btn-outline" onclick="openSetupModal()">+ Create Server</button>
-        <button class="btn-outline" onclick="openImportModal()">⬇ Modrinth</button>
-        <button class="btn-outline" onclick="openFtbModal()">⬇ FTB</button>
-        <button class="btn-outline" onclick="openAddModal()">+ Add Existing</button>
-        <button class="btn-outline" onclick="openWhitelist()">Whitelist</button>
-        <button class="btn-outline" onclick="openDiscordNotifyModal()">Notifications</button>
-        <button class="btn-outline hidden" id="btn-logout" onclick="logout()">Log out</button>
-      </div>
-    </div>
-  </header>
-  <div id="dashboard-player-panel" class="hidden">
-    <div class="dpp-inner">
-      <span class="dpp-label">ONLINE — <span id="dpp-server-name" class="dpp-server"></span></span>
-      <div id="dpp-player-tags" class="dpp-player-tags"></div>
-    </div>
-  </div>
-  <main id="dashboard-main">
-    <div class="dashboard-content-wrap">
-      <div id="instances-grid" class="grid"></div>
-      <div id="empty-state" class="empty hidden">
-        <div class="empty-icon">⬡</div>
-        <p>No instances found</p>
-        <p class="empty-sub">Add an instance or drop a folder into <code>~/.local/share/msm/instances/</code></p>
-        <button class="btn-primary" onclick="openAddModal()">Add Instance</button>
-      </div>
-    </div>
+<svg class="hidden" aria-hidden="true">
+  <symbol id="i-home"    viewBox="0 0 24 24"><path d="M3 11l9-8 9 8M5 9v12h14V9M10 21v-6h4v6"/></symbol>
+  <symbol id="i-console" viewBox="0 0 24 24"><path d="M4 5h16v14H4zM7 9l3 3-3 3M12 15h5"/></symbol>
+  <symbol id="i-players" viewBox="0 0 24 24"><path d="M9 11a4 4 0 100-8 4 4 0 000 8M2 21c0-5 3-7 7-7s7 2 7 7M16 3a4 4 0 010 8M18 14c3 1 4 3 4 7"/></symbol>
+  <symbol id="i-content" viewBox="0 0 24 24"><path d="M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></symbol>
+  <symbol id="i-backup"  viewBox="0 0 24 24"><path d="M4 4h16v5H4zM6 9v11h12V9M10 13h4"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 4v6M9 14v6"/></symbol>
+  <symbol id="i-more"    viewBox="0 0 24 24"><path d="M5 12v.01M12 12v.01M19 12v.01"/></symbol>
+  <symbol id="i-dots"    viewBox="0 0 24 24"><path d="M12 5v.01M12 12v.01M12 19v.01"/></symbol>
+  <symbol id="i-plus"    viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-down"    viewBox="0 0 24 24"><path d="M6 9l6 6 6-6"/></symbol>
+  <symbol id="i-check"   viewBox="0 0 24 24"><path d="M5 12l5 5 9-10"/></symbol>
+  <symbol id="i-close"   viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-bell"    viewBox="0 0 24 24"><path d="M6 17v-6a6 6 0 0112 0v6l2 1H4zM10 21h4"/></symbol>
+  <symbol id="i-shield"  viewBox="0 0 24 24"><path d="M12 3l8 3v6c0 5-4 8-8 9-4-1-8-4-8-9V6z"/></symbol>
+  <symbol id="i-logout"  viewBox="0 0 24 24"><path d="M14 4H5v16h9M10 12h11M17 8l4 4-4 4"/></symbol>
+  <symbol id="i-play"    viewBox="0 0 24 24"><path d="M7 4l13 8-13 8z"/></symbol>
+  <symbol id="i-stop"    viewBox="0 0 24 24"><path d="M6 6h12v12H6z"/></symbol>
+  <symbol id="i-restart" viewBox="0 0 24 24"><path d="M20 11a8 8 0 10-2 6M20 4v7h-7"/></symbol>
+  <symbol id="i-folder"  viewBox="0 0 24 24"><path d="M3 6h7l2 3h9v11H3z"/></symbol>
+  <symbol id="i-file"    viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6zM14 3v5h5"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></symbol>
+  <symbol id="i-warning" viewBox="0 0 24 24"><path d="M12 3l10 18H2zM12 10v5M12 18v.01"/></symbol>
+</svg>
+
+<div id="app">
+  <!-- ═════════════════════════════ SIDEBAR (desktop) ═══ -->
+  <aside class="sidebar">
+    <div class="wordmark"><span class="logo">⬡</span>MSM</div>
+    <nav id="server-list" class="server-list" aria-label="Servers"></nav>
+    <button class="side-btn" onclick="openAddServer()"><svg class="icon"><use href="#i-plus"/></svg>Add server</button>
+    <span class="grow"></span>
+    <button class="side-btn" onclick="openWhitelist()"><svg class="icon"><use href="#i-shield"/></svg>Whitelist and bans</button>
+    <button class="side-btn" onclick="openDiscordNotifyModal()"><svg class="icon"><use href="#i-bell"/></svg>Discord</button>
+    <button class="side-btn hidden" id="btn-logout" onclick="logout()"><svg class="icon"><use href="#i-logout"/></svg>Log out</button>
+  </aside>
+
+  <main id="empty-state" class="empty hidden">
+    <h1>No servers yet</h1>
+    <p class="empty-sub">Create one, import a modpack, or drop a server folder into <code>~/.local/share/msm/instances/</code></p>
+    <button class="btn-primary" onclick="openAddServer()">Add server</button>
   </main>
+
+  <!-- ═══════════════════════════════ SERVER VIEW ═══════ -->
+  <div id="view-server" class="view-server hidden">
+    <header class="server-header">
+      <button id="server-title" class="server-title" onclick="openServerSwitcher()" aria-label="Switch server">
+        <span id="server-icon" class="server-icon"></span>
+        <span class="server-title-text">
+          <span class="server-name-row"><span id="detail-name" class="server-name" role="heading" aria-level="1"></span><svg class="icon phone-only"><use href="#i-down"/></svg></span>
+          <span class="server-sub"><span id="detail-badge" class="status"></span><span id="detail-version" class="server-meta"></span></span>
+        </span>
+      </button>
+      <div class="server-actions desktop-only" data-server-actions></div>
+      <button class="btn-icon" onclick="openServerMenu(this)" aria-label="More server actions"><svg class="icon"><use href="#i-dots"/></svg></button>
+    </header>
+
+    <nav class="tab-nav" aria-label="Server pages">
+      <button data-page="overview" onclick="goPage('overview')">Overview</button>
+      <button data-page="console"  onclick="goPage('console')">Console</button>
+      <button data-page="players"  onclick="goPage('players')">Players</button>
+      <button data-page="content"  onclick="goPage('content')">Content</button>
+      <button data-page="backups"  onclick="goPage('backups')">Backups</button>
+      <button data-page="settings" onclick="goPage('settings')">Settings</button>
+    </nav>
+
+    <div id="content-seg" class="content-seg hidden">
+      <div class="seg">
+        <button data-sub="mods"      onclick="goPage('content', 'mods')">Mods</button>
+        <button data-sub="datapacks" onclick="goPage('content', 'datapacks')">Datapacks</button>
+        <button data-sub="files"     onclick="goPage('content', 'files')">Files</button>
+      </div>
+    </div>
+
+    <!-- Overview -->
+    <div id="tab-overview" class="tab-panel scroll-panel hidden">
+      <div class="page">
+        <div id="crash-panel" class="crash-panel hidden"></div>
+        <div class="tiles">
+          <div class="tile"><b id="tile-players">–</b><span>Players online</span></div>
+          <div class="tile"><b id="tile-tps">–</b><span>TPS, 20 is ideal</span></div>
+          <div class="tile"><b id="tile-ram">–</b><span id="tile-ram-label">Memory</span></div>
+          <div class="tile"><b id="tile-cpu">–</b><span>CPU</span></div>
+        </div>
+        <div class="server-actions phone-only" data-server-actions></div>
+
+        <div class="overview-grid">
+          <div class="overview-col">
+            <section class="card">
+              <div class="card-head">
+                <h2>Performance</h2>
+                <div class="seg">
+                  <button class="stats-window-btn" data-w="1h"  onclick="setStatsWindow('1h')">1h</button>
+                  <button class="stats-window-btn active" data-w="24h" onclick="setStatsWindow('24h')">24h</button>
+                  <button class="stats-window-btn" data-w="7d"  onclick="setStatsWindow('7d')">7d</button>
+                </div>
+              </div>
+              <div id="stats-summary" class="stats-summary"></div>
+              <p id="stats-no-data" class="empty-note hidden">No data for this period. Readings appear after the server has run for about a minute.</p>
+              <div id="stats-charts" class="stats-charts">
+                <div><div class="stats-chart-label">TPS</div><div class="stats-chart-container"><canvas id="chart-tps"></canvas></div></div>
+                <div><div class="stats-chart-label">Memory, GB</div><div class="stats-chart-container"><canvas id="chart-ram"></canvas></div></div>
+                <div><div class="stats-chart-label">Players online</div><div class="stats-chart-container"><canvas id="chart-players"></canvas></div></div>
+                <div><div class="stats-chart-label">CPU, %</div><div class="stats-chart-container"><canvas id="chart-cpu"></canvas></div></div>
+              </div>
+            </section>
+            <section class="card">
+              <h2>Player activity</h2>
+              <div id="stats-players"></div>
+            </section>
+          </div>
+          <div class="overview-col">
+            <section class="card">
+              <h2>Online now</h2>
+              <div id="overview-players" class="rows"></div>
+            </section>
+            <section class="card">
+              <h2>Backups</h2>
+              <p id="overview-backup"></p>
+              <button class="btn-outline btn-block" data-create-backup onclick="doCreateBackup()">Back up now</button>
+            </section>
+            <section class="card">
+              <h2>Recent activity</h2>
+              <div id="stats-events" class="rows"></div>
+            </section>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Console -->
+    <div id="tab-logs" class="tab-panel hidden">
+      <div class="log-filter-bar">
+        <div class="seg">
+          <button class="log-filter-btn active" data-level="all"   onclick="setLogFilter('all')">All</button>
+          <button class="log-filter-btn"        data-level="info"  onclick="setLogFilter('info')">Info</button>
+          <button class="log-filter-btn"        data-level="warn"  onclick="setLogFilter('warn')">Warn</button>
+          <button class="log-filter-btn"        data-level="error" onclick="setLogFilter('error')">Error</button>
+        </div>
+        <div class="log-search-wrap">
+          <input id="log-search" class="log-search" type="search" placeholder="Search the log" aria-label="Search the log"
+                 oninput="setLogSearch(this.value)" autocomplete="off" spellcheck="false">
+          <button id="btn-regex" class="log-tool-btn" onclick="toggleRegex()" title="Search with a regular expression" aria-label="Search with a regular expression">.*</button>
+        </div>
+        <button class="btn-icon" onclick="jumpToError()" title="Jump to next error" aria-label="Jump to next error"><svg class="icon"><use href="#i-warning"/></svg></button>
+        <button class="btn-icon" onclick="downloadLog()" title="Download log" aria-label="Download log"><svg class="icon"><use href="#i-download"/></svg></button>
+      </div>
+      <div id="log-output" tabindex="0" aria-label="Server log"></div>
+      <div id="cmd-autocomplete" class="cmd-autocomplete hidden" role="listbox"></div>
+      <div id="macros-panel" class="macros-panel hidden"></div>
+      <div class="macro-chips">
+        <span id="macro-chips"></span>
+        <button type="button" id="btn-macros" class="chip" onclick="toggleMacros()">Edit quick commands</button>
+      </div>
+      <form class="cmd-bar" onsubmit="submitCmd(event)">
+        <input id="cmd-input" type="text" placeholder="Send a command" aria-label="Command" autocomplete="off" autocapitalize="off" spellcheck="false">
+        <button type="submit" class="btn-primary">Send</button>
+      </form>
+    </div>
+
+    <!-- Players -->
+    <div id="tab-players" class="tab-panel scroll-panel hidden">
+      <div class="page">
+        <div class="toolbar">
+          <span id="players-msg" class="mods-msg"></span>
+          <button class="btn-outline" onclick="openWhitelist()"><svg class="icon"><use href="#i-shield"/></svg>Whitelist and bans</button>
+        </div>
+        <section class="card">
+          <h2>Online now</h2>
+          <div id="players-online" class="rows"></div>
+        </section>
+        <section class="card">
+          <h2>Played before</h2>
+          <p class="card-note">From saved player data, written when players log out and on autosave.</p>
+          <div id="players-list" class="rows"></div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Content: mods, datapacks, files -->
+    <div id="tab-mods" class="tab-panel scroll-panel hidden">
+      <div class="page">
+        <div class="toolbar">
+          <input id="mod-search" type="search" class="toolbar-search" placeholder="Search installed mods" aria-label="Search installed mods" oninput="renderMods()" autocomplete="off">
+          <button class="btn-outline" id="btn-add-mod" onclick="openAddModModal()"><svg class="icon"><use href="#i-plus"/></svg>Add mod</button>
+          <button class="btn-outline" id="btn-check-updates" onclick="doCheckUpdates()" disabled>Check updates</button>
+          <button class="btn-primary hidden" id="btn-update-all" onclick="doUpdateAll()">Update all</button>
+          <button class="btn-icon" id="btn-scan-mods" onclick="openModsMenu(this)" aria-label="More mod actions"><svg class="icon"><use href="#i-dots"/></svg></button>
+        </div>
+        <p id="mods-status-msg" class="mods-msg hidden" role="status"></p>
+        <div id="mod-list" class="card rows"></div>
+      </div>
+    </div>
+    <div id="tab-datapacks" class="tab-panel scroll-panel hidden">
+      <div class="page">
+        <div class="toolbar">
+          <button class="btn-outline" id="btn-add-datapack" onclick="openAddDatapackModal()"><svg class="icon"><use href="#i-plus"/></svg>Add datapack</button>
+          <button class="btn-outline" id="btn-check-dp-updates" onclick="doCheckDatapackUpdates()" disabled>Check updates</button>
+          <button class="btn-primary hidden" id="btn-update-all-dp" onclick="doUpdateAllDatapacks()">Update all</button>
+          <button class="btn-outline" id="btn-scan-datapacks" onclick="doScanDatapacks()">Scan folder</button>
+        </div>
+        <p id="datapacks-status-msg" class="mods-msg hidden" role="status"></p>
+        <div id="datapack-list" class="card rows"></div>
+      </div>
+    </div>
+    <div id="tab-files" class="tab-panel hidden">
+      <div class="files-layout">
+        <aside class="files-browser">
+          <nav id="files-crumbs" class="files-crumbs" aria-label="Folder"></nav>
+          <div id="files-list" class="files-list"></div>
+        </aside>
+        <section class="files-editor">
+          <div class="files-editor-bar">
+            <span id="files-current" class="files-current">No file open</span>
+            <span id="files-dirty" class="files-dirty hidden">unsaved</span>
+            <span id="files-msg" class="mods-msg hidden"></span>
+            <button id="btn-files-revert" class="btn-outline btn-sm" onclick="revertFile()" disabled>Revert</button>
+            <button id="btn-files-save" class="btn-primary btn-sm" onclick="saveFile()" disabled>Save</button>
+          </div>
+          <textarea id="files-text" class="files-text" spellcheck="false" autocomplete="off" disabled
+                    placeholder="Pick a config file to edit it." oninput="onFileEdited()"></textarea>
+          <div class="files-hint">Most mods read their config when the server starts — restart the server to apply changes. <kbd>Ctrl</kbd>+<kbd>S</kbd> saves.</div>
+        </section>
+      </div>
+    </div>
+
+    <!-- Backups -->
+    <div id="tab-backups" class="tab-panel scroll-panel hidden">
+      <div class="page">
+        <div class="toolbar">
+          <p id="backup-schedule-note" class="grow"></p>
+          <button class="btn-primary" id="btn-create-backup" data-create-backup onclick="doCreateBackup()">Back up now</button>
+        </div>
+        <p id="backup-status-msg" class="mods-msg hidden" role="status"></p>
+        <div id="backup-list" class="card rows"></div>
+      </div>
+    </div>
+
+    <!-- Settings -->
+    <div id="tab-settings" class="tab-panel scroll-panel hidden">
+      <div class="page settings-layout">
+        <nav id="settings-nav" class="settings-nav" aria-label="Settings sections">
+          <button data-group="general"     onclick="showSettingsGroup('general')">General</button>
+          <button data-group="world"       onclick="showSettingsGroup('world')">World</button>
+          <button data-group="access"      onclick="showSettingsGroup('access')">Access</button>
+          <button data-group="performance" onclick="showSettingsGroup('performance')">Performance</button>
+          <button data-group="automation"  onclick="showSettingsGroup('automation')">Automation</button>
+          <button data-group="alerts"      onclick="showSettingsGroup('alerts')">Alerts</button>
+        </nav>
+        <div class="settings-body">
+          <section class="card" data-group="general" data-save="props"><h2>General</h2><div class="props-form" data-props="general"></div></section>
+          <section class="card" data-group="world" data-save="props"><h2>World</h2><div class="props-form" data-props="world"></div></section>
+          <section class="card" data-group="access" data-save="props"><h2>Access</h2><div class="props-form" data-props="access"></div></section>
+          <section class="card" data-group="performance" data-save="props"><h2>Distance</h2><div class="props-form" data-props="performance"></div></section>
+
+          <section class="card" data-group="general">
+            <h2>Delete server</h2>
+            <p class="card-note">Removes the server from MSM. You choose whether its files and backups go too. The server must be stopped.</p>
+            <button id="btn-detail-delete" class="btn-danger" onclick="openDeleteModal()">Delete server…</button>
+          </section>
+
+          <section class="card" data-group="performance" data-save="java">
+            <h2>Java</h2>
+            <p id="java-required-note" class="card-note"></p>
+            <div class="props-form">
+              <label class="prop-row">
+                <span class="prop-label">Max memory, GB<span class="prop-hint">Applies the next time the server starts</span></span>
+                <input id="cfg-max-ram" type="number" min="0.5" step="0.5" placeholder="Java default">
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Java version</span>
+                <select id="cfg-java-select" onchange="onJavaSelectChange()"><option value="">System default</option></select>
+              </label>
+              <label class="prop-row hidden" id="cfg-java-custom-row">
+                <span class="prop-label">Path to Java</span>
+                <input id="cfg-java-custom" type="text" placeholder="/usr/lib/jvm/java-21-.../bin/java">
+              </label>
+            </div>
+          </section>
+
+          <section class="card" data-group="performance">
+            <div class="card-head"><h2>Disk usage</h2><button class="btn-outline" onclick="loadDiskUsage(detailId)">Refresh</button></div>
+            <div id="disk-usage-content"><div class="empty-note">Loading…</div></div>
+          </section>
+
+          <section class="card" data-group="automation" data-save="restart">
+            <h2>Restarts</h2>
+            <div class="props-form">
+              <label class="prop-row prop-row-check">
+                <span class="prop-label">Restart after a crash</span>
+                <input id="cfg-auto-restart" type="checkbox">
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Attempts before giving up</span>
+                <input id="cfg-max-attempts" type="number" min="1" max="10" required>
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Wait before restarting, seconds</span>
+                <input id="cfg-delay-secs" type="number" min="0" max="300" required>
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Scheduled restart<span class="prop-hint">Cron format. 0 4 * * * is daily at 04:00. Leave blank for none.</span></span>
+                <input id="cfg-schedule" type="text" placeholder="0 4 * * *">
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Warn players before a scheduled restart, seconds</span>
+                <input id="cfg-warning-secs" type="number" min="0" max="3600" required>
+              </label>
+            </div>
+          </section>
+
+          <section class="card" data-group="automation" data-save="backup">
+            <h2>Backups</h2>
+            <div class="props-form">
+              <label class="prop-row prop-row-check">
+                <span class="prop-label">Back up automatically</span>
+                <input id="backup-enabled" type="checkbox">
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Schedule<span class="prop-hint">Cron format. 0 3 * * * is daily at 03:00.</span></span>
+                <input id="backup-schedule" type="text">
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Backups to keep</span>
+                <input id="backup-keep" type="number" min="1" max="100" required>
+              </label>
+              <label class="prop-row prop-row-check">
+                <span class="prop-label">World files only<span class="prop-hint">Skip mods, configs and server files</span></span>
+                <input id="backup-world-only" type="checkbox">
+              </label>
+            </div>
+          </section>
+
+          <section class="card" data-group="automation">
+            <h2>Scheduled commands</h2>
+            <p class="card-note">Sent to the server at a fixed interval while it runs. Changes here apply right away.</p>
+            <div id="schedules-list" class="rows"></div>
+            <div class="schedule-add-form">
+              <input id="sched-name"     type="text"   placeholder="Name" aria-label="Name">
+              <input id="sched-cmd"      type="text"   placeholder="Command, e.g. save-all" aria-label="Command">
+              <input id="sched-interval" type="number" min="10" placeholder="Every … seconds" aria-label="Interval in seconds">
+              <button class="btn-outline" onclick="addSchedule()">Add</button>
+            </div>
+            <span id="schedules-msg" class="settings-msg hidden"></span>
+          </section>
+
+          <section class="card" data-group="alerts" data-save="alerts">
+            <h2>Health alerts</h2>
+            <p class="card-note">Sends a Discord notification when the server struggles.</p>
+            <div class="props-form">
+              <label class="prop-row prop-row-check">
+                <span class="prop-label">Send alerts</span>
+                <input id="alert-enabled" type="checkbox">
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Alert when TPS is below</span>
+                <input id="alert-tps-min" type="number" min="1" max="20" step="0.5" required>
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Low TPS readings in a row</span>
+                <input id="alert-tps-consecutive" type="number" min="1" max="10" required>
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Alert when memory is above, %</span>
+                <input id="alert-ram-pct" type="number" min="50" max="99" required>
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Memory limit, MB<span class="prop-hint">0 uses Max memory from the Java settings</span></span>
+                <input id="alert-max-ram" type="number" min="0" required>
+              </label>
+            </div>
+          </section>
+
+          <div id="save-bar" class="save-bar hidden" role="status">
+            <span id="save-msg" class="grow">Unsaved changes</span>
+            <button class="btn-ghost" onclick="discardSettings()">Discard</button>
+            <button id="btn-save-settings" class="btn-primary" onclick="saveSettings()">Save</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <nav class="bottom-nav phone-only" aria-label="Server pages">
+      <button data-page="overview" onclick="goPage('overview')"><svg class="icon"><use href="#i-home"/></svg>Home</button>
+      <button data-page="console"  onclick="goPage('console')"><svg class="icon"><use href="#i-console"/></svg>Console</button>
+      <button data-page="players"  onclick="goPage('players')"><svg class="icon"><use href="#i-players"/></svg>Players</button>
+      <button data-page="content"  onclick="goPage('content')"><svg class="icon"><use href="#i-content"/></svg>Content</button>
+      <button data-page="backups settings" onclick="openMoreMenu(this)"><svg class="icon"><use href="#i-more"/></svg>More</button>
+    </nav>
+  </div>
 </div>
 
-<!-- ════════════════════════════════ DETAIL VIEW ═════ -->
-<div id="view-detail" class="hidden">
-  <header class="topbar">
-    <div class="topbar-inner">
-      <button class="btn-back" onclick="showDashboard()">← All Instances</button>
-      <div class="detail-heading">
-        <span id="detail-name" class="detail-name"></span>
-        <span id="detail-badge" class="badge"></span>
-        <span id="detail-version" class="detail-version"></span>
-      </div>
-      <div class="topbar-right">
-        <span id="detail-error" class="inline-error hidden"></span>
-        <button class="btn-outline btn-sm" onclick="openUpdateModal()">Update Version</button>
-        <button id="btn-detail-duplicate" class="btn-outline btn-sm" onclick="openDuplicateModal()">Duplicate</button>
-        <button id="btn-detail-start" class="btn-start hidden" onclick="detailStart()">Start</button>
-        <button id="btn-detail-stop"  class="btn-stop  hidden" onclick="detailStop()">Stop</button>
-      </div>
+<!-- ═════════════════════ MENU, CONFIRMATION, PROGRESS ═══ -->
+<dialog id="menu-dialog" class="menu-dialog"></dialog>
+<dialog id="confirm-dialog" class="dialog">
+  <form method="dialog">
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-body" class="dialog-body"></p>
+    <div class="dialog-actions">
+      <button value="cancel" class="btn-outline">Cancel</button>
+      <button value="ok" id="confirm-ok" class="btn-primary"></button>
     </div>
-  </header>
-
-  <div id="player-bar" class="player-bar hidden"></div>
-  <div id="metrics-bar" class="metrics-bar hidden"></div>
-  <div id="crash-panel" class="crash-panel hidden"></div>
-
-  <nav class="tab-nav">
-    <button class="tab-btn active" data-tab="logs"     onclick="switchTab('logs')">Logs</button>
-    <button class="tab-btn"        data-tab="mods"     onclick="switchTab('mods')">Mods</button>
-    <button class="tab-btn"        data-tab="datapacks" onclick="switchTab('datapacks')">Datapacks</button>
-    <button class="tab-btn"        data-tab="files"    onclick="switchTab('files')">Files</button>
-    <button class="tab-btn"        data-tab="players"  onclick="switchTab('players')">Players</button>
-    <button class="tab-btn"        data-tab="backups"  onclick="switchTab('backups')">Backups</button>
-    <button class="tab-btn"        data-tab="stats"    onclick="switchTab('stats')">Stats</button>
-    <button class="tab-btn"        data-tab="settings" onclick="switchTab('settings')">Settings</button>
-  </nav>
-
-  <div id="tab-logs" class="tab-panel">
-    <div class="log-filter-bar">
-      <div class="log-filter-btns">
-        <button class="log-filter-btn active" data-level="all"   onclick="setLogFilter('all')">All</button>
-        <button class="log-filter-btn"        data-level="info"  onclick="setLogFilter('info')">Info</button>
-        <button class="log-filter-btn"        data-level="warn"  onclick="setLogFilter('warn')">Warn</button>
-        <button class="log-filter-btn"        data-level="error" onclick="setLogFilter('error')">Error</button>
-      </div>
-      <div class="log-search-wrap">
-        <input id="log-search" class="log-search" type="text" placeholder="Search logs…"
-               oninput="setLogSearch(this.value)" autocomplete="off" spellcheck="false">
-        <button id="btn-regex" class="log-tool-btn" onclick="toggleRegex()" title="Toggle regex search">.*</button>
-      </div>
-      <div class="log-tool-btns">
-        <button class="log-tool-btn" onclick="jumpToError()" title="Jump to next error">⚠</button>
-        <button class="log-tool-btn" onclick="downloadLog()" title="Download log">↓</button>
-      </div>
-    </div>
-    <div id="log-output"></div>
-    <div id="cmd-autocomplete" class="cmd-autocomplete hidden" role="listbox"></div>
-    <div id="macros-panel" class="macros-panel hidden"></div>
-    <form class="cmd-bar" onsubmit="submitCmd(event)">
-      <span class="prompt">&gt;</span>
-      <input id="cmd-input" type="text" placeholder="Send command…" autocomplete="off" spellcheck="false">
-      <button type="button" id="btn-macros" class="btn-macros" onclick="toggleMacros()" title="Macros">⚡</button>
-      <button type="submit">Send</button>
-    </form>
-  </div>
-  <div id="tab-mods" class="tab-panel hidden">
-    <div class="mods-toolbar">
-      <button class="btn-outline" id="btn-scan-mods" onclick="doScanMods()">⟳ Scan Mods</button>
-      <button class="btn-outline" id="btn-check-updates" onclick="doCheckUpdates()" disabled>↑ Check Updates</button>
-      <button class="btn-primary" id="btn-update-all" onclick="doUpdateAll()" disabled>Update All</button>
-      <button class="btn-outline" id="btn-add-mod" onclick="openAddModModal()">+ Add Mod</button>
-      <button class="btn-outline" id="btn-share-mods" onclick="openShareModal()">⇪ Share with players</button>
-      <span id="mods-status-msg" class="mods-msg hidden"></span>
-    </div>
-    <div id="mod-list"></div>
-  </div>
-  <div id="tab-datapacks" class="tab-panel hidden">
-    <div class="mods-toolbar">
-      <button class="btn-outline" id="btn-scan-datapacks" onclick="doScanDatapacks()">⟳ Scan Datapacks</button>
-      <button class="btn-outline" id="btn-check-dp-updates" onclick="doCheckDatapackUpdates()" disabled>↑ Check Updates</button>
-      <button class="btn-primary" id="btn-update-all-dp" onclick="doUpdateAllDatapacks()" disabled>Update All</button>
-      <button class="btn-outline" id="btn-add-datapack" onclick="openAddDatapackModal()">+ Add Datapack</button>
-      <span id="datapacks-status-msg" class="mods-msg hidden"></span>
-    </div>
-    <div id="datapack-list"></div>
-  </div>
-
-  <div id="tab-files" class="tab-panel hidden">
-    <div class="files-layout">
-      <aside class="files-browser">
-        <nav id="files-crumbs" class="files-crumbs" aria-label="Folder"></nav>
-        <div id="files-list" class="files-list"></div>
-      </aside>
-      <section class="files-editor">
-        <div class="files-editor-bar">
-          <span id="files-current" class="files-current">No file open</span>
-          <span id="files-dirty" class="files-dirty hidden">unsaved</span>
-          <span id="files-msg" class="mods-msg hidden"></span>
-          <button id="btn-files-revert" class="btn-outline btn-sm" onclick="revertFile()" disabled>Revert</button>
-          <button id="btn-files-save" class="btn-primary btn-sm" onclick="saveFile()" disabled>Save</button>
-        </div>
-        <textarea id="files-text" class="files-text" spellcheck="false" autocomplete="off" disabled
-                  placeholder="Pick a config file on the left to edit it." oninput="onFileEdited()"></textarea>
-        <div class="files-hint">Most mods read their config when the server starts — restart the server to apply changes. <kbd>Ctrl</kbd>+<kbd>S</kbd> saves.</div>
-      </section>
-    </div>
-  </div>
-
-  <div id="tab-players" class="tab-panel hidden">
-    <div class="mods-toolbar">
-      <button class="btn-outline" onclick="loadPlayerData(detailId)">⟳ Refresh</button>
-      <span id="players-msg" class="mods-msg">Saved player data — written when players log out and on autosave.</span>
-    </div>
-    <div id="players-list" class="players-list"></div>
-  </div>
-
-  <div id="tab-settings" class="tab-panel hidden">
-    <div class="settings-body">
-
-      <!-- Server Properties -->
-      <section class="settings-section">
-        <div class="settings-section-header">
-          <h4>Server Properties</h4>
-          <span class="settings-note">Requires server restart to take effect</span>
-        </div>
-        <div id="props-form" class="props-form">
-          <div class="settings-loading">Loading…</div>
-        </div>
-        <div class="settings-actions">
-          <button class="btn-primary" onclick="saveProperties()">Save Properties</button>
-          <span id="props-msg" class="settings-msg hidden"></span>
-        </div>
-      </section>
-
-      <!-- Restart Settings -->
-      <section class="settings-section">
-        <div class="settings-section-header">
-          <h4>Restart Settings</h4>
-        </div>
-        <div class="props-form">
-          <label class="prop-row prop-row-check">
-            <span class="prop-label">Auto-restart on crash</span>
-            <input id="cfg-auto-restart" type="checkbox">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Max restart attempts</span>
-            <input id="cfg-max-attempts" type="number" min="1" max="10" value="3" class="prop-input-sm">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Restart delay (seconds)</span>
-            <input id="cfg-delay-secs" type="number" min="0" max="300" value="10" class="prop-input-sm">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Scheduled restart (cron)</span>
-            <input id="cfg-schedule" type="text" placeholder="0 4 * * * (daily at 4am)" class="prop-input">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Pre-restart warning (seconds)</span>
-            <input id="cfg-warning-secs" type="number" min="0" max="3600" value="300" class="prop-input-sm">
-          </label>
-        </div>
-        <div class="settings-actions">
-          <button class="btn-primary" onclick="saveRestartConfig()">Save Restart Settings</button>
-          <span id="restart-cfg-msg" class="settings-msg hidden"></span>
-        </div>
-      </section>
-
-      <!-- Java Settings -->
-      <section class="settings-section">
-        <div class="settings-section-header">
-          <h4>Java</h4>
-          <span id="java-required-note" class="settings-note"></span>
-        </div>
-        <div class="props-form">
-          <label class="prop-row">
-            <span class="prop-label">Java installation</span>
-            <select id="cfg-java-select" class="prop-select" onchange="onJavaSelectChange()">
-              <option value="">System default</option>
-            </select>
-          </label>
-          <label class="prop-row hidden" id="cfg-java-custom-row">
-            <span class="prop-label">Custom path</span>
-            <input id="cfg-java-custom" type="text" class="prop-input" placeholder="/usr/lib/jvm/java-21-.../bin/java">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Max RAM (GB)</span>
-            <input id="cfg-max-ram" type="number" min="0.5" step="0.5" placeholder="Java default" class="prop-input-sm">
-            <span class="prop-hint">Applies on next server start</span>
-          </label>
-        </div>
-        <div class="settings-actions">
-          <button class="btn-primary" onclick="saveJavaConfig()">Save Java Settings</button>
-          <span id="java-cfg-msg" class="settings-msg hidden"></span>
-        </div>
-      </section>
-
-      <!-- Disk Usage -->
-      <section class="settings-section">
-        <div class="settings-section-header">
-          <h4>Disk Usage</h4>
-          <button class="btn-outline btn-sm" onclick="loadDiskUsage(detailId)">Refresh</button>
-        </div>
-        <div id="disk-usage-content">
-          <div class="settings-loading">Loading…</div>
-        </div>
-      </section>
-
-      <!-- Automated Backups -->
-      <section class="settings-section">
-        <div class="settings-section-header">
-          <h4>Automated Backups</h4>
-        </div>
-        <div class="props-form">
-          <label class="prop-row prop-row-check">
-            <span class="prop-label">Enable automated backups</span>
-            <input id="backup-enabled" type="checkbox">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Schedule (cron)</span>
-            <input id="backup-schedule" type="text" class="prop-input">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Keep last N backups</span>
-            <input id="backup-keep" type="number" min="1" max="100" value="10" class="prop-input-sm">
-          </label>
-          <label class="prop-row prop-row-check">
-            <span class="prop-label">World files only</span>
-            <input id="backup-world-only" type="checkbox">
-            <span class="prop-hint">Skip server JARs, configs — back up only world data</span>
-          </label>
-        </div>
-        <div class="settings-actions">
-          <button class="btn-primary" onclick="saveBackupConfig()">Save Backup Settings</button>
-          <span id="backup-cfg-msg" class="settings-msg hidden"></span>
-        </div>
-      </section>
-
-      <!-- Health Alerts -->
-      <section class="settings-section">
-        <div class="settings-section-header">
-          <h4>Health Alerts</h4>
-          <span class="settings-note">Sends Discord notifications when thresholds are crossed</span>
-        </div>
-        <div class="props-form">
-          <label class="prop-row prop-row-check">
-            <span class="prop-label">Enable alerts</span>
-            <input id="alert-enabled" type="checkbox">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Min TPS threshold</span>
-            <input id="alert-tps-min" type="number" min="1" max="20" step="0.5" value="15" class="prop-input-sm">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Consecutive low-TPS readings</span>
-            <input id="alert-tps-consecutive" type="number" min="1" max="10" value="3" class="prop-input-sm">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">RAM alert threshold (%)</span>
-            <input id="alert-ram-pct" type="number" min="50" max="99" value="90" class="prop-input-sm">
-          </label>
-          <label class="prop-row">
-            <span class="prop-label">Max RAM (MB, for % calc)</span>
-            <input id="alert-max-ram" type="number" min="0" value="0" class="prop-input-sm">
-            <span class="prop-hint">0 = use Max RAM from Java settings</span>
-          </label>
-        </div>
-        <div class="settings-actions">
-          <button class="btn-primary" onclick="saveAlertsConfig()">Save Alert Settings</button>
-          <span id="alerts-cfg-msg" class="settings-msg hidden"></span>
-        </div>
-      </section>
-
-      <!-- Scheduled Commands -->
-      <section class="settings-section">
-        <div class="settings-section-header">
-          <h4>Scheduled Commands</h4>
-          <span class="settings-note">Commands sent to the server at a fixed interval while running</span>
-        </div>
-        <div id="schedules-list"></div>
-        <div class="schedule-add-form">
-          <input id="sched-name"     type="text"   placeholder="Name (e.g. save-all)"  class="prop-input">
-          <input id="sched-cmd"      type="text"   placeholder="Command (e.g. save-all)" class="prop-input">
-          <input id="sched-interval" type="number" min="10" placeholder="Interval (secs)" class="prop-input-sm">
-          <button class="btn-primary btn-sm" onclick="addSchedule()">Add</button>
-        </div>
-        <span id="schedules-msg" class="settings-msg hidden"></span>
-      </section>
-
-      <!-- Danger Zone -->
-      <section class="settings-section danger-zone">
-        <div class="settings-section-header">
-          <h4>Danger Zone</h4>
-          <span class="settings-note">The server must be stopped</span>
-        </div>
-        <div class="settings-actions">
-          <button id="btn-detail-delete" class="btn-stop" onclick="openDeleteModal()">Delete Server…</button>
-        </div>
-      </section>
-
-    </div>
-  </div>
-
-  <div id="tab-backups" class="tab-panel hidden">
-    <div class="backup-toolbar">
-      <button class="btn-primary" id="btn-create-backup" onclick="doCreateBackup()">Create Backup</button>
-      <span id="backup-status-msg" class="backup-msg hidden"></span>
-    </div>
-    <div id="backup-list"></div>
-  </div>
-
-  <div id="tab-stats" class="tab-panel hidden">
-    <div class="stats-toolbar">
-      <span class="stats-label">Window:</span>
-      <button class="stats-window-btn" data-w="1h"  onclick="setStatsWindow('1h')">1H</button>
-      <button class="stats-window-btn active" data-w="24h" onclick="setStatsWindow('24h')">24H</button>
-      <button class="stats-window-btn" data-w="7d"  onclick="setStatsWindow('7d')">7D</button>
-    </div>
-    <div id="stats-summary" class="stats-summary"></div>
-    <div class="stats-charts">
-      <div class="stats-chart-wrap">
-        <div class="stats-chart-label">TPS</div>
-        <div class="stats-chart-container"><canvas id="chart-tps"></canvas></div>
-      </div>
-      <div class="stats-chart-wrap">
-        <div class="stats-chart-label">RAM (MB)</div>
-        <div class="stats-chart-container"><canvas id="chart-ram"></canvas></div>
-      </div>
-      <div class="stats-chart-wrap">
-        <div class="stats-chart-label">Players Online</div>
-        <div class="stats-chart-container"><canvas id="chart-players"></canvas></div>
-      </div>
-      <div class="stats-chart-wrap">
-        <div class="stats-chart-label">CPU %</div>
-        <div class="stats-chart-container"><canvas id="chart-cpu"></canvas></div>
-      </div>
-    </div>
-    <div id="stats-events"></div>
-    <div id="stats-players"></div>
-  </div>
-</div>
+  </form>
+</dialog>
+<dialog id="power-dialog" class="dialog" aria-live="polite"></dialog>
+<dialog id="add-server-dialog" class="dialog">
+  <h2>Add a server</h2>
+  <p class="dialog-body">What do you want to start from?</p>
+  <button class="option" onclick="startAddServer(openSetupModal)"><svg class="icon"><use href="#i-plus"/></svg><span><b>New server</b><span>Pick a mod loader and version</span></span></button>
+  <button class="option" onclick="startAddServer(openImportModal)"><svg class="icon"><use href="#i-download"/></svg><span><b>Modrinth modpack</b><span>Import a pack from Modrinth</span></span></button>
+  <button class="option" onclick="startAddServer(openFtbModal)"><svg class="icon"><use href="#i-download"/></svg><span><b>FTB modpack</b><span>Search Feed the Beast packs</span></span></button>
+  <button class="option" onclick="startAddServer(openAddModal)"><svg class="icon"><use href="#i-folder"/></svg><span><b>Existing server</b><span>Use a server folder already on this machine</span></span></button>
+  <form method="dialog" class="dialog-actions"><button class="btn-outline">Cancel</button></form>
+</dialog>
 
 <!-- ══════════════════════════ ADD INSTANCE MODAL ════ -->
 <div id="modal-backdrop" class="modal-backdrop hidden" onclick="backdropClose(event)">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true">
     <div class="modal-header">
-      <h3>Add Instance</h3>
-      <button class="btn-close" onclick="closeAddModal()">✕</button>
+      <h3>Add an existing server</h3>
+      <button class="btn-close" onclick="closeAddModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <form id="add-form" onsubmit="submitAdd(event)">
       <div class="field">
@@ -429,7 +463,7 @@
       <div id="add-error" class="error-msg hidden"></div>
       <div class="modal-footer">
         <button type="button" class="btn-outline" onclick="closeAddModal()">Cancel</button>
-        <button id="btn-add-submit" type="submit" class="btn-primary">Add Instance</button>
+        <button id="btn-add-submit" type="submit" class="btn-primary">Add server</button>
       </div>
     </form>
   </div>
@@ -437,10 +471,10 @@
 
 <!-- ══════════════════════ DUPLICATE INSTANCE MODAL ═══ -->
 <div id="duplicate-modal-backdrop" class="modal-backdrop hidden" onclick="if (event.target === event.currentTarget) closeDuplicateModal()">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true">
     <div class="modal-header">
       <h3>Duplicate <span id="duplicate-source"></span></h3>
-      <button class="btn-close" onclick="closeDuplicateModal()">✕</button>
+      <button class="btn-close" onclick="closeDuplicateModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <form onsubmit="submitDuplicate(event)">
       <div class="modal-body">
@@ -462,10 +496,10 @@
 
 <!-- ════════════════════════ DELETE INSTANCE MODAL ═══ -->
 <div id="delete-modal-backdrop" class="modal-backdrop hidden" onclick="if (event.target === event.currentTarget) closeDeleteModal()">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true">
     <div class="modal-header">
       <h3>Delete <span id="delete-name"></span></h3>
-      <button class="btn-close" onclick="closeDeleteModal()">✕</button>
+      <button class="btn-close" onclick="closeDeleteModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <form onsubmit="submitDelete(event)">
       <div class="modal-body">
@@ -488,7 +522,7 @@
       </div>
       <div class="modal-footer">
         <button type="button" class="btn-outline" onclick="closeDeleteModal()">Cancel</button>
-        <button id="btn-delete-submit" type="submit" class="btn-stop" disabled>Delete</button>
+        <button id="btn-delete-submit" type="submit" class="btn-danger" disabled>Delete</button>
       </div>
     </form>
   </div>
@@ -496,10 +530,10 @@
 
 <!-- ═══════════════════════ CREATE SERVER WIZARD ═══ -->
 <div id="setup-modal-backdrop" class="modal-backdrop hidden" onclick="setupBackdropClose(event)">
-  <div class="modal modal-wide">
+  <div class="modal modal-wide" role="dialog" aria-modal="true">
     <div class="modal-header">
-      <h3>Create New Server</h3>
-      <button class="btn-close" onclick="closeSetupModal()">✕</button>
+      <h3>New server</h3>
+      <button class="btn-close" onclick="closeSetupModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
 
     <!-- Step 1: config -->
@@ -519,7 +553,7 @@
           <div class="field-row">
             <div class="field">
               <label for="setup-loader">Mod Loader</label>
-              <select id="setup-loader" class="prop-select" onchange="loadSetupVersions()">
+              <select id="setup-loader" onchange="loadSetupVersions()">
                 <option value="neoforge">NeoForge</option>
                 <option value="forge">Forge</option>
                 <option value="fabric">Fabric</option>
@@ -533,11 +567,11 @@
           <div class="field-row">
             <div class="field">
               <label for="setup-mc-ver">Minecraft Version</label>
-              <select id="setup-mc-ver" class="prop-select" required onchange="renderSetupLoaderVersions()"></select>
+              <select id="setup-mc-ver" required onchange="renderSetupLoaderVersions()"></select>
             </div>
             <div class="field">
               <label for="setup-loader-ver" id="setup-loader-ver-label">Loader Version</label>
-              <select id="setup-loader-ver" class="prop-select" required></select>
+              <select id="setup-loader-ver" required></select>
             </div>
           </div>
           <div id="setup-error" class="error-msg hidden"></div>
@@ -566,10 +600,10 @@
 <aside id="wl-drawer" class="wl-drawer hidden">
   <div class="wl-header">
     <div>
-      <div class="wl-title">Global Whitelist</div>
-      <div class="wl-subtitle">Synced to all servers on change</div>
+      <div class="wl-title">Whitelist and bans</div>
+      <div class="wl-subtitle">Applies to all servers</div>
     </div>
-    <button class="btn-close" onclick="closeWhitelist()">✕</button>
+    <button class="btn-close" onclick="closeWhitelist()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
   </div>
 
   <div class="wl-tabs">
@@ -622,10 +656,10 @@
 
 <!-- ══════════════════════════ UPDATE VERSION MODAL ═══ -->
 <div id="update-modal-backdrop" class="modal-backdrop hidden" onclick="updateBackdropClose(event)">
-  <div class="modal modal-wide">
+  <div class="modal modal-wide" role="dialog" aria-modal="true">
     <div class="modal-header">
       <h3>Update Server Version</h3>
-      <button class="btn-close" onclick="closeUpdateModal()">✕</button>
+      <button class="btn-close" onclick="closeUpdateModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
 
     <!-- Step 1: version selection -->
@@ -640,35 +674,35 @@
           <div id="update-pack-section" class="hidden">
             <div class="field hidden" id="update-pack-installed-field">
               <label for="update-pack-installed">Currently Installed Version</label>
-              <select id="update-pack-installed" class="prop-select" onchange="renderUpdatePackChoices()"></select>
+              <select id="update-pack-installed" onchange="renderUpdatePackChoices()"></select>
               <span class="field-hint">This pack was imported before MSM recorded versions — pick the one you have.</span>
             </div>
             <div class="field">
               <label for="update-pack-version">New Modpack Version</label>
-              <select id="update-pack-version" class="prop-select"></select>
+              <select id="update-pack-version"></select>
             </div>
             <div class="update-warning">
-              ⚠ MSM takes a full backup, then replaces the pack's mods and config files with the new version's. Mods you added yourself are kept; changes you made to the pack's own config files are overwritten (they're in the backup).
+              MSM takes a full backup, then replaces the pack's mods and config files with the new version's. Mods you added yourself are kept; changes you made to the pack's own config files are overwritten (they're in the backup).
             </div>
           </div>
           <div id="update-loader-section">
             <div class="field-row">
               <div class="field">
                 <label for="update-mc-ver">Minecraft Version</label>
-                <select id="update-mc-ver" class="prop-select" onchange="renderUpdateLoaderVersions()"></select>
+                <select id="update-mc-ver" onchange="renderUpdateLoaderVersions()"></select>
               </div>
               <div class="field">
                 <label for="update-loader-ver" id="update-loader-ver-label">New Loader Version</label>
-                <select id="update-loader-ver" class="prop-select"></select>
+                <select id="update-loader-ver"></select>
               </div>
             </div>
             <div id="update-mc-note" class="update-warning hidden">
-              ⚠ Upgrading Minecraft converts the world, and older versions can't open it again. MSM takes a full backup first, so you can roll back.
+              Upgrading Minecraft converts the world, and older versions can't open it again. MSM takes a full backup first, so you can roll back.
             </div>
             <div id="update-mods" class="update-mods hidden"></div>
           </div>
           <div class="update-warning">
-            ⚠ The server must be stopped before updating. Mods may require a matching loader version — verify compatibility before starting.
+            The server must be stopped before updating. Mods may require a matching loader version — verify compatibility before starting.
           </div>
           <div id="update-error" class="error-msg hidden"></div>
         </div>
@@ -692,10 +726,10 @@
 
 <!-- ═══════════════════════ IMPORT MODPACK MODAL ═══ -->
 <div id="import-modal-backdrop" class="modal-backdrop hidden" onclick="importBackdropClose(event)">
-  <div class="modal modal-wide">
+  <div class="modal modal-wide" role="dialog" aria-modal="true">
     <div class="modal-header">
-      <h3>Import Modpack from Modrinth</h3>
-      <button class="btn-close" onclick="closeImportModal()">✕</button>
+      <h3>Modrinth modpack</h3>
+      <button class="btn-close" onclick="closeImportModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
 
     <!-- Step 1: search + configure -->
@@ -717,7 +751,7 @@
 
         <div class="field hidden" id="import-version-field">
           <label>Version</label>
-          <select id="import-version" class="prop-select"></select>
+          <select id="import-version"></select>
         </div>
 
         <div class="field">
@@ -758,10 +792,10 @@
 
 <!-- ═══════════════════════ IMPORT FTB MODAL ═══════════════════ -->
 <div id="ftb-modal-backdrop" class="modal-backdrop hidden" onclick="ftbBackdropClose(event)">
-  <div class="modal modal-wide">
+  <div class="modal modal-wide" role="dialog" aria-modal="true">
     <div class="modal-header">
-      <h3>Import Modpack from Feed the Beast</h3>
-      <button class="btn-close" onclick="closeFtbModal()">✕</button>
+      <h3>FTB modpack</h3>
+      <button class="btn-close" onclick="closeFtbModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
 
     <!-- Step 1: search + configure -->
@@ -786,7 +820,7 @@
 
           <div class="field">
             <label>Version</label>
-            <select id="ftb-version" class="prop-select"></select>
+            <select id="ftb-version"></select>
           </div>
 
           <div class="field">
@@ -828,10 +862,10 @@
 
 <!-- ═══════════════════════ ADD MOD MODAL ═══════════════════════ -->
 <div id="add-mod-modal-backdrop" class="modal-backdrop hidden" onclick="addModBackdropClose(event)">
-  <div class="modal modal-wide">
+  <div class="modal modal-wide" role="dialog" aria-modal="true">
     <div class="modal-header">
       <h3>Add Mod from Modrinth</h3>
-      <button class="btn-close" onclick="closeAddModModal()">✕</button>
+      <button class="btn-close" onclick="closeAddModModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
 
     <div class="setup-form-body">
@@ -852,11 +886,11 @@
           <div class="import-project-desc" id="add-mod-desc"></div>
         </div>
         <div id="add-mod-client-warning" class="update-warning hidden">
-          ⚠ Modrinth marks this mod as client-only — it doesn't run on servers, and servers usually crash on startup with client-only mods installed. Install it on players' clients instead.
+          Modrinth marks this mod as client-only — it doesn't run on servers, and servers usually crash on startup with client-only mods installed. Install it on players' clients instead.
         </div>
         <div class="field">
           <label>Version</label>
-          <select id="add-mod-version" class="prop-select"></select>
+          <select id="add-mod-version"></select>
         </div>
       </div>
 
@@ -872,10 +906,10 @@
 
 <!-- ═══════════════════════ SHARE WITH PLAYERS MODAL ══ -->
 <div id="share-modal-backdrop" class="modal-backdrop hidden" onclick="if (event.target === event.currentTarget) closeShareModal()">
-  <div class="modal modal-wide share-modal">
+  <div class="modal modal-wide share-modal" role="dialog" aria-modal="true">
     <div class="modal-header">
       <h3>Share mods with players</h3>
-      <button class="btn-close" onclick="closeShareModal()">✕</button>
+      <button class="btn-close" onclick="closeShareModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <div class="setup-form-body">
       <label class="share-toggle">
@@ -909,10 +943,10 @@
 
 <!-- ═════════════════════════════ INVENTORY MODAL ══ -->
 <div id="inv-modal-backdrop" class="modal-backdrop hidden" onclick="if (event.target === event.currentTarget) closeInvModal()">
-  <div class="modal modal-wide inv-modal">
+  <div class="modal modal-wide inv-modal" role="dialog" aria-modal="true">
     <div class="modal-header">
       <h3 id="inv-title">Inventory</h3>
-      <button class="btn-close" onclick="closeInvModal()">✕</button>
+      <button class="btn-close" onclick="closeInvModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <div class="setup-form-body">
       <div id="inv-meta" class="inv-meta"></div>
@@ -929,10 +963,10 @@
 
 <!-- ══════════════════════ DISCORD NOTIFICATIONS MODAL ══ -->
 <div id="discord-notify-modal" class="modal-backdrop hidden" onclick="discordNotifyBackdropClose(event)">
-  <div class="modal">
+  <div class="modal" role="dialog" aria-modal="true">
     <div class="modal-header">
       <h3>Discord Notifications</h3>
-      <button class="btn-close" onclick="closeDiscordNotifyModal()">✕</button>
+      <button class="btn-close" onclick="closeDiscordNotifyModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
     <div class="modal-body">
       <p class="settings-hint">Choose which events the Discord bot announces in your channel.</p>
@@ -977,10 +1011,10 @@
 
 <!-- ═══════════════════════ ADD DATAPACK MODAL ═══════════════════════ -->
 <div id="add-dp-modal-backdrop" class="modal-backdrop hidden" onclick="addDpBackdropClose(event)">
-  <div class="modal modal-wide">
+  <div class="modal modal-wide" role="dialog" aria-modal="true">
     <div class="modal-header">
       <h3>Add Datapack from Modrinth</h3>
-      <button class="btn-close" onclick="closeAddDatapackModal()">✕</button>
+      <button class="btn-close" onclick="closeAddDatapackModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
     </div>
 
     <div class="setup-form-body">
@@ -1002,7 +1036,7 @@
         </div>
         <div class="field">
           <label>Version</label>
-          <select id="add-dp-version" class="prop-select"></select>
+          <select id="add-dp-version"></select>
         </div>
       </div>
 

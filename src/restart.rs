@@ -127,25 +127,19 @@ async fn say(state: &AppState, instance_id: &str, message: &str) {
 }
 
 async fn do_restart(state: &Arc<AppState>, instance_id: &str) {
-    if let Err(e) = instance::stop_instance(state.clone(), instance_id).await {
-        tracing::warn!("Scheduled restart: stop failed for '{}': {}", instance_id, e);
-        return;
-    }
-
-    if !instance::wait_until_stopped(state, instance_id).await {
-        tracing::warn!(
-            "Scheduled restart: '{}' did not stop within {}s",
-            instance_id,
-            instance::STOP_TIMEOUT.as_secs()
-        );
-        return;
-    }
-
-    if let Err(e) = instance::start_instance(state.clone(), instance_id).await {
-        tracing::error!("Scheduled restart: start failed for '{}': {}", instance_id, e);
+    if let Err(e) = restart_now(state, instance_id).await {
+        tracing::error!("Scheduled restart of '{}' failed: {}", instance_id, e);
     }
 }
 
+/// Stops the server, waits until its world is saved and starts it again.
+pub async fn restart_now(state: &Arc<AppState>, instance_id: &str) -> Result<(), String> {
+    instance::stop_instance(state.clone(), instance_id).await?;
+    if !instance::wait_until_stopped(state, instance_id).await {
+        return Err(format!("The server did not stop within {}s", instance::STOP_TIMEOUT.as_secs()));
+    }
+    instance::start_instance(state.clone(), instance_id).await
+}
 
 #[cfg(test)]
 mod tests {

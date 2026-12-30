@@ -14,11 +14,15 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Delete a stopped server, optionally with its server files and backups (refuses to delete a folder another instance uses)
 
 ### Web Dashboard
+- Works on phones as well as desktops: bottom navigation, full-size touch targets, and the browser's back button works
+- Overview page per server: who is online, TPS and memory now, charts, and recent starts, stops and crashes
+- Start, stop, restart or switch servers with step-by-step progress; anything that would disconnect players asks first
+- A server's own `server-icon.png` is used as its icon in the dashboard
 - Real-time console log with level filtering (All / Info / Warn / Error) and free-text search
 - Live player list, TPS, and RAM metrics
 - Server properties editor (preserves comments and ordering in `server.properties`)
 - Config file editor for `config/`, `defaultconfigs/`, `kubejs/` and the world's `serverconfig/` (text files only; saves are atomic)
-- Players tab: every player with saved data, their last position, a read-only inventory / ender chest view, and "Move to spawn" for players stuck somewhere (server must be stopped; the old player file is kept as `.msm-bak`)
+- Players page: every player with saved data, their last position, a read-only inventory / ender chest view, and "Move to spawn" for players stuck somewhere (server must be stopped; the old player file is kept as `.msm-bak`)
 - Setup wizard for new instances — pick NeoForge, Forge or Fabric, then choose the Minecraft and loader versions from dropdowns
 
 ### Backups
@@ -26,7 +30,7 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Configurable retention (keep N most recent backups)
 - World-only or full-server backup
 - Restore from any listed backup — the server is made to match the backup exactly (files added since are removed), and MSM's version/loader/Java settings are put back too
-- Every modpack or loader update first takes a full, labelled backup that's kept outside the normal rotation (newest 3), with a one-click **Roll back** in the Backups tab
+- Every modpack or loader update first takes a full, labelled backup that's kept outside the normal rotation (newest 3), with a one-click **Roll back** on the Backups page
 
 ### Mods & modpacks
 - Scans installed mods and checks Modrinth for updates
@@ -152,7 +156,7 @@ channel_id = 123456789012345678
 
 ### Adding a server instance
 
-**Option A — Setup wizard:** open the dashboard and click **Create Server**. Pick a loader and versions; the server is installed to `~/.local/share/msm/servers/<name>/` unless you enter a different directory.
+**Option A — Setup wizard:** open the dashboard, click **Add server** and choose **New server**. Pick a loader and versions; the server is installed to `~/.local/share/msm/servers/<name>/` unless you enter a different directory.
 
 **Option B — Auto-discovery:** copy an existing NeoForge server folder into `~/.local/share/msm/instances/`. The manager will detect it on the next scan (within 30 seconds) and generate an `msm.toml` from `run.sh` and `server.properties` automatically.
 
@@ -199,7 +203,7 @@ When started from a terminal, the dashboard opens in your browser automatically.
 
 ## Sharing mods with players
 
-On an instance's **Mods** tab, click **Share with players** and turn sharing on. MSM works out what players need and gives you a join page link to send them:
+Open the server's **⋮** menu, choose **Share mods with players** and turn sharing on. MSM works out what players need and gives you a join page link to send them:
 
 - **What players get:** for Modrinth modpacks, the pack's client files (including client-only mods and configs) minus anything you removed from the server; plus mods you added to the server that Modrinth says are needed on clients. Server-only mods are left out. Jars that aren't on Modrinth are off by default — tick the ones players need. Any automatic choice can be overridden.
 - **Prism Launcher (recommended):** the join page offers a ready-made instance. Players drag it into Prism and press Launch. On every launch, [packwiz-installer](https://packwiz.infra.link/) syncs the mods with the server — new mods are downloaded, removed ones deleted — and moves the instance to a new Minecraft or loader version when the server changes. The server is already in the multiplayer list.

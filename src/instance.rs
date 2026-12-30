@@ -828,6 +828,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restart_stops_and_starts_again() {
+        let (state, dir) = server("restart", RUNS_UNTIL_STOPPED);
+        assert!(crate::restart::restart_now(&state, "a").await.is_err(), "nothing to restart yet");
+        start_instance(state.clone(), "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Running).await;
+        crate::restart::restart_now(&state, "a").await.unwrap();
+        wait_for(&state, InstanceStatus::Running).await;
+        assert_eq!(starts(&dir), 2);
+    }
+
+    #[tokio::test]
     async fn cannot_start_while_files_are_changing() {
         let (state, dir) = server("locked", RUNS_UNTIL_STOPPED);
         let guard = lock_files(&state, "a").await.unwrap();

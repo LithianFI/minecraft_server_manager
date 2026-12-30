@@ -63,6 +63,8 @@ msm binary (single process)
 │   ├── POST /api/instances/:id/start
 │   ├── POST /api/instances/:id/stop
 │   ├── POST /api/instances/:id/switch
+│   ├── POST /api/instances/:id/restart
+│   ├── GET  /api/instances/:id/icon → the server's server-icon.png
 │   ├── POST /api/instances/:id/backup
 │   └── POST /api/instances/:id/cmd → write to server stdin
 │
@@ -263,30 +265,28 @@ Auto-notifications (to configured channel):
 
 Plain HTML/CSS/JS in three files under `src/ui/`, embedded into the binary via `include_str!`. No framework, no build step.
 
-### Dashboard (main view)
+### Layout
 
-Instance cards in a grid. Each card shows:
-- Instance name + Minecraft version
-- Status badge (RUNNING / STOPPED / STARTING / CRASHED)
-- Player count and names (when running)
-- Primary action button (Start / Stop / Switch To) + Details link
-- Error message area for failed API calls
+One server is shown at a time. Desktops get a sidebar with all servers and a tab bar; phones (820 px and narrower) get a server switcher in the header and a bottom navigation bar. The breakpoint is set in both `style.css` and `PHONE_LAYOUT` in `app.js`.
 
-Header bar shows a running-instance indicator with animated pulse dot.
+The URL hash holds the current place, `#/<server>/<page>[/<section>]`, so back, refresh and bookmarks work.
 
-### Instance Detail View
+| Page | Contents |
+|---|---|
+| Overview | Online players, TPS and memory, charts, recent events |
+| Console | Log output with filters and search, command input, macros |
+| Players | Saved player data, inventories, move to spawn |
+| Content | Mods, datapacks and config files |
+| Backups | Create, restore, roll back |
+| Settings | Grouped settings with one save bar that saves only what changed |
 
-Clicking a card navigates to a full-screen detail view with:
-
-- **Logs tab**: streaming log output with level coloring, auto-scroll pinning, command input bar
-- **Mods tab**: placeholder (Phase 3)
-- **Backups tab**: placeholder (Phase 2)
+Starting, stopping, restarting and switching show their progress in a dialog driven by `state_changed` events. Destructive actions go through `askConfirm`.
 
 ### UI source files
 
 | File | Purpose |
 |---|---|
-| `src/ui/index.html` | HTML structure — two views (dashboard, detail) + add-instance modal |
+| `src/ui/index.html` | HTML structure — app shell, pages, dialogs, and the SVG icon sprite |
 | `src/ui/style.css` | CSS token system + all component styles |
 | `src/ui/app.js` | All application logic: SSE handling, rendering, API calls |
 
