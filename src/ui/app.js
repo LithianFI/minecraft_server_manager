@@ -512,10 +512,9 @@ function renderServerList() {
 }
 
 function updateBadgeHTML(inst) {
-  const count = inst.available_updates.length
-  if (!count) return ''
-  const text = `${count} update${count === 1 ? '' : 's'} available`
-  return `<span class="update-badge" title="${text}" aria-label="${text}">${count}</span>`
+  // All mods count as one, like in the list on the Overview page
+  const count = foundUpdates(inst).length
+  return count ? `<span class="update-badge" title="Updates available" aria-label="Updates available">${count}</span>` : ''
 }
 
 function statusHTML(inst) {
@@ -652,20 +651,48 @@ function refreshCrashPanel(inst) {
 }
 
 // ─── Available updates and disk space ─────────────────────────────────────────
-function refreshUpdatesPanel(inst) {
-  const panel = document.getElementById('updates-panel')
-  panel.classList.toggle('hidden', inst.available_updates.length === 0)
-  const row = (title, detail, dialog) => `<div class="row">
-    <div class="row-main"><div class="row-title">${esc(title)}</div><div class="row-sub">${esc(detail)}</div></div>
-    <button class="btn-outline" onclick="openFoundUpdates(this, '${dialog}')">Update…</button></div>`
+const MAX_NAMED_UPDATES = 3
+// This many mods with updates suggest a modpack that MSM doesn't know about
+const LIKELY_PACK_UPDATES = 20
+
+function nameSome(names) {
+  const rest = names.length - MAX_NAMED_UPDATES
+  return rest > 1 ? `${names.slice(0, MAX_NAMED_UPDATES).join(', ')} and ${rest} more` : names.join(', ')
+}
+
+/** The updates as lines to show: { title, detail, dialog }, with mods and datapacks grouped. */
+function foundUpdates(inst) {
   const ofKind = kind => inst.available_updates.filter(u => u.kind === kind)
   const grouped = (kind, dialog) => {
-    const found = ofKind(kind)
-    return found.length ? row(`${found.length} ${kind}${found.length === 1 ? '' : 's'}`, found.map(u => u.name).join(', '), dialog) : ''
+    const names = ofKind(kind).map(u => u.name)
+    return names.length ? [{ title: `${names.length} ${kind}${names.length === 1 ? '' : 's'}`, detail: nameSome(names), dialog }] : []
   }
-  panel.innerHTML = '<h2>Updates available</h2><div class="rows">' +
-    [...ofKind('pack'), ...ofKind('loader')].map(u => row(u.name, `${u.from} → ${u.to}`, 'version')).join('') +
-    grouped('mod', 'mods') + grouped('datapack', 'datapacks') + '</div>'
+  return [
+    ...[...ofKind('pack'), ...ofKind('loader')].map(u => ({ title: u.name, detail: `${u.from} → ${u.to}`, dialog: 'version' })),
+    ...grouped('mod', 'mods'),
+    ...grouped('datapack', 'datapacks'),
+  ]
+}
+
+function refreshUpdatesPanel(inst) {
+  const panel = document.getElementById('updates-panel')
+  const found = foundUpdates(inst)
+  panel.classList.toggle('hidden', found.length === 0)
+  const row = (title, detail, button) => `<div class="row">
+    <div class="row-main"><div class="row-title">${esc(title)}</div><div class="row-sub">${esc(detail)}</div></div>${button}</div>`
+  const rows = found.map(u => row(u.title, u.detail, `<button class="btn-outline" onclick="openFoundUpdates(this, '${u.dialog}')">Update…</button>`))
+  const isLikelyPack = !inst.pack_source && inst.available_updates.filter(u => u.kind === 'mod').length >= LIKELY_PACK_UPDATES
+  if (isLikelyPack) {
+    rows.unshift(row('Is this server from an FTB modpack?', 'Choose the pack, and MSM looks for new pack versions instead of single mods.',
+      '<button class="btn-outline" onclick="openFtbLink()">Choose pack…</button>'))
+  }
+  panel.innerHTML = `<h2>Updates available</h2><div class="rows">${rows.join('')}</div>`
+}
+
+async function openFtbLink() {
+  await openUpdateModal('version')
+  el$('update-ftb-link').open = true
+  el$('update-ftb-term').focus()
 }
 
 async function openFoundUpdates(btn, dialog) {

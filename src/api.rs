@@ -979,6 +979,8 @@ pub async fn set_ftb_pack(
     if let Some(inst) = state.instances.read().await.get(&id) {
         let _ = state.log_tx.send(WsEvent::InstanceUpdated { instance: InstanceInfo::from(inst) });
     }
+    // Its mods no longer count as separate updates
+    crate::update_check::recheck(state, id);
     Ok(StatusCode::NO_CONTENT)
 }
 
