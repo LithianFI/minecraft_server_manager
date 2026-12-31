@@ -211,7 +211,6 @@ p.mods-msg { margin-bottom: 14px; }
 .crash-exception { white-space: pre-wrap; }
 .crash-suspects span { font-weight: 600; }
 
-.updates-panel { margin-bottom: 20px; }
 .update-badge { flex: none; min-width: 24px; padding: 2px 7px; border-radius: 12px; background: var(--green); color: #0d2417; font-size: 13px; font-weight: 700; text-align: center; }
 .disk-banner { padding: 10px var(--gutter); background: var(--red-dim); color: #ffb3ac; font-size: 15px; }
 .disk-banner div { display: flex; align-items: center; gap: 10px; }
