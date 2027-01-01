@@ -161,7 +161,7 @@ async fn do_import(state: &Arc<AppState>, req: ImportRequest) -> Result<(), Stri
 
     // ── 5. Create server directory ─────────────────────────────────────────────
     let server_path = if req.server_path.trim().is_empty() {
-        crate::config::data_dir().join("servers").join(&instance_id)
+        crate::layout::server_dir(&instance_id)
     } else {
         PathBuf::from(&req.server_path)
     };

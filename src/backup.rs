@@ -9,7 +9,7 @@ use cron::Schedule;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
-use crate::config::data_dir;
+use crate::config::{InstanceConfig, data_dir};
 use crate::disk;
 use crate::datapack_mgr::{self, DatapackLock};
 use crate::mod_mgr::{self, ModLock};
@@ -42,28 +42,32 @@ struct BackupMeta {
 
 /// The instance settings that must match the server files, so a rollback puts them back too.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SettingsSnapshot {
-    minecraft_version: String,
-    loader: Option<String>,
-    loader_version: Option<String>,
-    modrinth_version_id: Option<String>,
+pub(crate) struct SettingsSnapshot {
+    pub minecraft_version: String,
+    pub loader: Option<String>,
+    pub loader_version: Option<String>,
+    pub modrinth_version_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    ftb_pack: Option<crate::config::FtbPack>,
-    java_path: Option<String>,
+    pub ftb_pack: Option<crate::config::FtbPack>,
+    pub java_path: Option<String>,
 }
 
 /// Stored inside every archive as `.msm/backup.json`.
 #[derive(Debug, Serialize, Deserialize)]
-struct Manifest {
-    instance_id: String,
+pub(crate) struct Manifest {
+    pub instance_id: String,
     world_only: bool,
-    settings: SettingsSnapshot,
+    pub settings: SettingsSnapshot,
+    /// All of msm.toml, for making a new server from the backup. A restore into an existing server
+    /// only uses `settings`. None in older backups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<InstanceConfig>,
     /// MSM's mod and datapack lists live outside the server folder. None in older backups, and
     /// when the folder was never scanned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    mods: Option<ModLock>,
+    pub mods: Option<ModLock>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    datapacks: Option<DatapackLock>,
+    pub datapacks: Option<DatapackLock>,
 }
 
 const MANIFEST_PATH: &str = ".msm/backup.json";
@@ -125,6 +129,32 @@ pub fn list_backups(instance_id: &str) -> Vec<BackupInfo> {
 
     infos.sort_by_key(|info| std::cmp::Reverse(info.created_at));
     infos
+}
+
+/// Backups grouped by server.
+#[derive(Debug, Serialize)]
+pub struct BackupGroup {
+    pub instance_id: String,
+    /// None when the server is no longer in MSM
+    pub display_name: Option<String>,
+    pub backups: Vec<BackupInfo>,
+}
+
+/// Every server's backups, including those left by deleted servers.
+pub async fn list_all_backups(state: &AppState) -> Vec<BackupGroup> {
+    let names: HashMap<String, String> = state.instances.read().await.values()
+        .map(|i| (i.id.clone(), crate::state::InstanceInfo::from(i).display_name))
+        .collect();
+    let Ok(dirs) = fs::read_dir(data_dir().join("backups")) else { return Vec::new() };
+    let mut groups: Vec<BackupGroup> = dirs.flatten()
+        .map(|dir| {
+            let instance_id = dir.file_name().to_string_lossy().into_owned();
+            BackupGroup { display_name: names.get(&instance_id).cloned(), backups: list_backups(&instance_id), instance_id }
+        })
+        .filter(|group| !group.backups.is_empty())
+        .collect();
+    groups.sort_by(|a, b| (a.display_name.is_none(), &a.instance_id).cmp(&(b.display_name.is_none(), &b.instance_id)));
+    groups
 }
 
 pub async fn trigger_backup(state: Arc<AppState>, instance_id: String) {
@@ -243,6 +273,7 @@ async fn plan_backup(state: &AppState, instance_id: &str, kind: &BackupKind) -> 
             ftb_pack: meta.ftb_pack.clone(),
             java_path: inst.config.server.java_path.clone(),
         },
+        config: Some(inst.config.clone()),
         mods: mod_mgr::has_lock(dir).then(|| mod_mgr::read_lock(dir)),
         datapacks: datapack_mgr::has_lock(dir).then(|| datapack_mgr::read_lock(dir)),
     };
@@ -531,7 +562,8 @@ pub fn delete_backup(instance_id: &str, filename: &str) -> Result<(), String> {
 }
 
 pub fn backup_path(instance_id: &str, filename: &str) -> Result<PathBuf, String> {
-    if filename.contains('/') || filename.contains('\\') || filename.contains("..") {
+    let is_plain = |name: &str| !name.is_empty() && !name.contains(['/', '\\']) && !name.contains("..");
+    if !is_plain(instance_id) || !is_plain(filename) {
         return Err("Invalid backup filename".to_string());
     }
     let path = backup_dir(instance_id).join(filename);
@@ -711,7 +743,7 @@ fn has_files_to_save(server: &Path, world_only: bool) -> bool {
 
 /// Puts back the mod list saved in the backup; older backups don't have one, so the restored
 /// folder is scanned instead.
-async fn restore_mod_list(state: &AppState, server: &Path, instance_dir: &Path, saved: Option<ModLock>) -> Result<(), String> {
+pub(crate) async fn restore_mod_list(state: &AppState, server: &Path, instance_dir: &Path, saved: Option<ModLock>) -> Result<(), String> {
     match saved {
         Some(lock) => mod_mgr::write_lock(instance_dir, &lock),
         None if !server.join("mods").exists() => mod_mgr::write_lock(instance_dir, &ModLock::default()),
@@ -719,7 +751,7 @@ async fn restore_mod_list(state: &AppState, server: &Path, instance_dir: &Path, 
     }
 }
 
-async fn restore_datapack_list(state: &AppState, server: &Path, instance_dir: &Path, saved: Option<DatapackLock>) -> Result<(), String> {
+pub(crate) async fn restore_datapack_list(state: &AppState, server: &Path, instance_dir: &Path, saved: Option<DatapackLock>) -> Result<(), String> {
     match saved {
         Some(lock) => datapack_mgr::write_lock(instance_dir, &lock),
         None if !datapack_mgr::find_datapacks_dir(server).exists() => {
@@ -729,7 +761,7 @@ async fn restore_datapack_list(state: &AppState, server: &Path, instance_dir: &P
     }
 }
 
-fn open_archive(path: &Path) -> Result<tar::Archive<zstd::Decoder<'static, std::io::BufReader<File>>>, String> {
+pub(crate) fn open_archive(path: &Path) -> Result<tar::Archive<zstd::Decoder<'static, std::io::BufReader<File>>>, String> {
     let file = File::open(path).map_err(|e| format!("Failed to open backup: {}", e))?;
     let decoder = zstd::Decoder::new(file).map_err(|e| format!("zstd decoder error: {}", e))?;
     Ok(tar::Archive::new(decoder))
@@ -743,11 +775,11 @@ fn top_level(path: &Path) -> Option<String> {
 
 /// Reads the manifest, and whether the backup holds only world folders. Backups made before
 /// manifests existed are classified by their contents.
-fn inspect_archive(path: &Path) -> Result<(Option<Manifest>, bool), String> {
+pub(crate) fn inspect_archive(path: &Path) -> Result<(Option<Manifest>, bool), String> {
     let mut archive = open_archive(path)?;
     let mut all_world = true;
-    for entry in archive.entries().map_err(|e| format!("Failed to read backup: {}", e))? {
-        let mut entry = entry.map_err(|e| format!("Failed to read backup: {}", e))?;
+    for entry in archive.entries().map_err(unreadable)? {
+        let mut entry = entry.map_err(unreadable)?;
         let entry_path = entry.path().map_err(|e| e.to_string())?.into_owned();
         if entry_path.ends_with(MANIFEST_PATH) {
             let mut json = String::new();
@@ -762,6 +794,26 @@ fn inspect_archive(path: &Path) -> Result<(Option<Manifest>, bool), String> {
         }
     }
     Ok((None, all_world))
+}
+
+/// Unpacks the server files, without MSM's manifest, into an existing folder.
+pub(crate) fn unpack(backup: &Path, into: &Path) -> Result<(), String> {
+    let mut archive = open_archive(backup)?;
+    archive.set_preserve_permissions(true);
+    for entry in archive.entries().map_err(unreadable)? {
+        let mut entry = entry.map_err(unreadable)?;
+        let entry_path = entry.path().map_err(|e| e.to_string())?.into_owned();
+        if top_level(&entry_path).as_deref() == Some(".msm") {
+            continue;
+        }
+        // unpack_in refuses paths that would land outside the folder
+        entry.unpack_in(into).map_err(|e| format!("Failed to extract {}: {}", entry_path.display(), e))?;
+    }
+    Ok(())
+}
+
+fn unreadable(e: std::io::Error) -> String {
+    format!("Failed to read backup: {}", e)
 }
 
 const STAGING_DIR: &str = ".msm-restore-staging";
@@ -780,21 +832,7 @@ fn clean_restore(backup: &Path, server: &Path, world_only: bool) -> Result<(), S
     }
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
 
-    let unpacked = (|| -> Result<(), String> {
-        let mut archive = open_archive(backup)?;
-        archive.set_preserve_permissions(true);
-        for entry in archive.entries().map_err(|e| format!("Failed to read backup: {}", e))? {
-            let mut entry = entry.map_err(|e| format!("Failed to read backup: {}", e))?;
-            let entry_path = entry.path().map_err(|e| e.to_string())?.into_owned();
-            if top_level(&entry_path).as_deref() == Some(".msm") {
-                continue;
-            }
-            // unpack_in refuses paths that would land outside the staging folder
-            entry.unpack_in(&staging).map_err(|e| format!("Failed to extract {}: {}", entry_path.display(), e))?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = unpacked {
+    if let Err(e) = unpack(backup, &staging) {
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
@@ -1078,6 +1116,7 @@ pub(crate) mod tests {
                 minecraft_version: "26.1".into(), loader: Some("fabric".into()), loader_version: Some("0.18.5".into()),
                 modrinth_version_id: Some("old".into()), ftb_pack: None, java_path: None,
             },
+            config: None,
             mods: None,
             datapacks: None,
         }).unwrap()

@@ -121,6 +121,8 @@ The browser uses `EventSource` (auto-reconnect built-in). Commands flow the othe
     └── creative/
 ```
 
+Servers in a folder the user chose stay there. `servers/` holds the files of servers removed from MSM with their files kept.
+
 The `server/` subdirectory is where the user places their existing server files. The manager never modifies files outside of `mods/` and the backup directory.
 
 ---

@@ -12,6 +12,7 @@ mod ftb;
 mod instance;
 mod instance_admin;
 mod java;
+mod layout;
 mod metrics;
 mod metrics_db;
 mod players;
@@ -20,6 +21,7 @@ mod mod_mgr;
 mod modpack;
 mod pack_update;
 mod restart;
+mod restore_new;
 mod scheduler;
 mod setup;
 mod sse;
@@ -157,6 +159,9 @@ async fn main() {
         .route("/api/instances/{id}/backups/{filename}/download", get(api::download_backup))
         .route("/api/instances/{id}/backups/{filename}/copy", post(api::copy_backup))
         .route("/api/instances/{id}/backups/{filename}", axum::routing::delete(api::delete_backup))
+        .route("/api/backups", get(api::list_all_backups))
+        .route("/api/backups/{id}/{filename}/new-server", post(api::new_server_from_backup))
+        .route("/api/setup/restore-upload", post(api::new_server_from_upload))
         .route("/api/instances/{id}/mods", get(api::list_mods).post(api::scan_mods))
         .route("/api/instances/{id}/mods/updates", get(api::get_mod_updates))
         .route("/api/instances/{id}/mods/search", get(api::search_mods_for_instance))
@@ -231,6 +236,7 @@ async fn main() {
     let addr = format!("0.0.0.0:{}", port);
     tracing::info!("Listening on http://localhost:{}", port);
 
+    restore_new::remove_leftover_uploads();
     backup::start_schedulers(state.clone());
     restart::start_restart_schedulers(state.clone());
     scheduler::start_command_schedulers(state.clone());

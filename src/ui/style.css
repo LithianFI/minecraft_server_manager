@@ -84,6 +84,7 @@ input:not([type=checkbox]), select {
   border: 1px solid var(--border-hi); border-radius: var(--r);
   font: 400 16px var(--body);
 }
+input[type=file] { padding-top: 7px; }
 ::placeholder { color: var(--text-muted); opacity: 1; }
 input[type=checkbox], .share-switch {
   appearance: none; position: relative; flex: none;

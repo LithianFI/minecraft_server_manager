@@ -122,7 +122,7 @@ async fn do_import(state: &Arc<AppState>, req: FtbImportRequest) -> Result<(), S
 
     // Resolve server directory
     let server_path: PathBuf = if req.server_path.trim().is_empty() {
-        crate::config::data_dir().join("servers").join(&instance_id)
+        crate::layout::server_dir(&instance_id)
     } else {
         PathBuf::from(&req.server_path)
     };

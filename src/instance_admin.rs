@@ -1,13 +1,12 @@
 //! Duplicating and deleting instances.
 //!
-//! An instance lives in two places: its metadata dir (`instances/<id>/`, msm.toml and lock files)
-//! and its server dir (`config.server.path`, usually `servers/<id>/`). Backups and metrics are
-//! keyed by the instance ID.
+//! See [`crate::layout`] for where its files are. Backups and metrics are keyed by the instance ID.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::config::{data_dir, load_instance_dir};
+use crate::layout;
 use crate::state::{AppState, InstanceInfo, InstanceState, InstanceStatus, WsEvent};
 
 const MSM_TOML: &str = "msm.toml";
@@ -27,7 +26,7 @@ pub fn slugify(name: &str) -> String {
 
 /// Saves a new instance's config and adds it to MSM.
 pub async fn register(state: &AppState, id: String, config: crate::config::InstanceConfig) -> Result<InstanceInfo, String> {
-    let instance_dir = data_dir().join("instances").join(&id);
+    let instance_dir = layout::instance_dir(&id);
     tokio::fs::create_dir_all(&instance_dir)
         .await
         .map_err(|e| format!("Failed to create instance directory: {}", e))?;
@@ -58,8 +57,8 @@ pub async fn duplicate(
         (src.config.clone(), src.config.server.path.clone(), src.instance_dir.clone())
     };
 
-    let new_meta = data_dir().join("instances").join(new_id);
-    let new_server = data_dir().join("servers").join(new_id);
+    let new_meta = layout::instance_dir(new_id);
+    let new_server = layout::server_dir(new_id);
     if new_server.starts_with(&source_server) {
         return Err(format!("Can't copy '{}' into itself", source_server.display()));
     }
@@ -83,14 +82,14 @@ pub async fn duplicate(
         dist.token.clear();
     }
 
-    let written = write_metadata(&source_meta, &new_meta, &config).await;
+    let written = write_metadata(&source_meta, &source_server, &new_meta, &config).await;
     if let Err(e) = written {
-        remove_partial(&new_meta, &new_server).await;
+        let _ = remove_dir(&new_meta).await;
         return Err(e);
     }
 
     let Some((id, inst_state)) = load_instance_dir(&new_meta).await else {
-        remove_partial(&new_meta, &new_server).await;
+        let _ = remove_dir(&new_meta).await;
         return Err("The copied instance could not be loaded".to_string());
     };
     let info = InstanceInfo::from(&inst_state);
@@ -114,23 +113,22 @@ fn copy_server_dir(from: &Path, to: &Path) -> Result<(), String> {
     })
 }
 
-/// Copies the source's lock files etc. into `new_meta`, then writes msm.toml last: the
+/// Copies the source's lock files etc. (not its server files) into `new_meta`, then writes msm.toml last: the
 /// instance watcher picks up any dir with an msm.toml, and must not see a half-made one.
-async fn write_metadata(source_meta: &Path, new_meta: &Path, config: &crate::config::InstanceConfig) -> Result<(), String> {
+async fn write_metadata(source_meta: &Path, source_server: &Path, new_meta: &Path, config: &crate::config::InstanceConfig) -> Result<(), String> {
     let (from, to) = (source_meta.to_path_buf(), new_meta.to_path_buf());
+    let server_in_meta = source_server.strip_prefix(source_meta).ok()
+        .and_then(|p| p.components().next())
+        .map(|c| c.as_os_str().to_string_lossy().into_owned());
     tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&to).map_err(|e| format!("Failed to create '{}': {}", to.display(), e))?;
-        copy_dir_contents(&from, &to, &[MSM_TOML])
+        let skip: Vec<&str> = std::iter::once(MSM_TOML).chain(server_in_meta.as_deref()).collect();
+        copy_dir_contents(&from, &to, &skip)
     })
     .await
     .map_err(|e| format!("Copy task failed: {}", e))??;
 
     config.save(new_meta)
-}
-
-async fn remove_partial(meta: &Path, server: &Path) {
-    let _ = tokio::fs::remove_dir_all(meta).await;
-    let _ = tokio::fs::remove_dir_all(server).await;
 }
 
 /// Recursively copies the entries of `from` into the existing dir `to`, skipping top-level
@@ -179,7 +177,8 @@ pub struct DeleteOptions {
     pub delete_backups: bool,
 }
 
-/// Removes an instance from MSM. Server files and backups are only deleted when asked for.
+/// Removes an instance from MSM. Server files and backups are only deleted when asked for; server
+/// files kept from inside the instance's folder are moved to `servers/`.
 pub async fn delete(state: &Arc<AppState>, id: &str, opts: DeleteOptions) -> Result<(), String> {
     let trash = data_dir().join(format!(".deleting-{}-{}", id, chrono::Utc::now().timestamp_millis()));
     let has_process = state.processes.lock().await.contains_key(id);
@@ -194,17 +193,27 @@ pub async fn delete(state: &Arc<AppState>, id: &str, opts: DeleteOptions) -> Res
         }
         let server_path = inst.config.server.path.clone();
         let in_meta_dir = server_path.starts_with(&inst.instance_dir);
-        if in_meta_dir && !opts.delete_server_files {
-            return Err("This server's files are inside its MSM folder, so they can only be deleted together.".to_string());
+        if server_path == inst.instance_dir && !opts.delete_server_files {
+            return Err("This server's files are mixed with MSM's own, so they can only be deleted together.".to_string());
         }
-        if opts.delete_server_files {
+        if opts.delete_server_files || in_meta_dir {
             let others: Vec<&Path> = instances.values().filter(|i| i.id != id).map(|i| i.config.server.path.as_path()).collect();
             check_server_dir_deletable(&server_path, &data_dir(), &others)?;
         }
+        let detached = (in_meta_dir && !opts.delete_server_files && server_path.exists())
+            .then(|| detach_server(id, &server_path))
+            .transpose()?;
         // Move the metadata dir out of instances/ while holding the lock, so the instance
         // watcher can't rediscover it mid-delete
-        std::fs::rename(&inst.instance_dir, &trash)
-            .map_err(|e| format!("Failed to remove '{}': {}", inst.instance_dir.display(), e))?;
+        std::fs::rename(&inst.instance_dir, &trash).map_err(|e| {
+            if let Some(kept) = &detached {
+                let _ = std::fs::rename(kept, &server_path);
+            }
+            format!("Failed to remove '{}': {}", inst.instance_dir.display(), e)
+        })?;
+        if let Some(kept) = &detached {
+            tracing::info!("Kept the server files of '{}' in '{}'", id, kept.display());
+        }
         instances.remove(id);
         server_path
     };
@@ -237,6 +246,16 @@ pub async fn delete(state: &Arc<AppState>, id: &str, opts: DeleteOptions) -> Res
     }
 }
 
+/// Moves server files out of the instance's folder, so they outlive it.
+fn detach_server(id: &str, server: &Path) -> Result<PathBuf, String> {
+    let kept = layout::new_detached_dir(id);
+    kept.parent()
+        .map_or(Ok(()), std::fs::create_dir_all)
+        .and_then(|_| std::fs::rename(server, &kept))
+        .map_err(|e| format!("Couldn't move the server files to '{}': {}", kept.display(), e))?;
+    Ok(kept)
+}
+
 async fn remove_dir(path: &Path) -> Result<(), String> {
     match tokio::fs::remove_dir_all(path).await {
         Ok(()) => Ok(()),
@@ -264,7 +283,49 @@ fn check_server_dir_deletable(server: &Path, data_dir: &Path, other_servers: &[&
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+
+    /// Instance `id` in the standard layout, with a world and a mod list
+    async fn state_with(id: &str) -> Arc<AppState> {
+        let (state, old) = crate::instance::tests::server(&format!("admin-{id}"), "");
+        let _ = std::fs::remove_dir_all(old);
+        let _ = std::fs::remove_dir_all(layout::instance_dir(id));
+        let server = layout::server_dir(id);
+        std::fs::create_dir_all(server.join("world")).unwrap();
+        std::fs::write(server.join("world/level.dat"), "day 1").unwrap();
+        std::fs::write(layout::instance_dir(id).join("mods.lock.toml"), "mods = []\n").unwrap();
+        let mut config = state.instances.write().await.remove("a").unwrap().config;
+        config.server.path = server;
+        register(&state, id.to_string(), config).await.unwrap();
+        state
+    }
+
+    #[tokio::test]
+    async fn duplicate_is_complete_and_independent() {
+        let state = state_with("dup-src").await;
+        let _ = std::fs::remove_dir_all(layout::instance_dir("dup-new"));
+        duplicate(&state, "dup-src", "dup-new", "New").await.unwrap();
+        let copy = layout::server_dir("dup-new");
+        assert_eq!(state.instances.read().await["dup-new"].config.server.path, copy);
+        assert_eq!(std::fs::read_to_string(copy.join("world/level.dat")).unwrap(), "day 1");
+        assert!(layout::instance_dir("dup-new").join("mods.lock.toml").exists());
+        assert!(layout::server_dir("dup-src").join("world/level.dat").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_keeps_server_files_unless_asked() {
+        let state = state_with("del-keep").await;
+        let kept = layout::new_detached_dir("del-keep");
+        let options = |delete_server_files| DeleteOptions { delete_server_files, delete_backups: false };
+        delete(&state, "del-keep", options(false)).await.unwrap();
+        assert!(!layout::instance_dir("del-keep").exists());
+        assert_eq!(std::fs::read_to_string(kept.join("world/level.dat")).unwrap(), "day 1");
+        std::fs::remove_dir_all(&kept).unwrap();
+
+        let state = state_with("del-all").await;
+        let not_kept = layout::new_detached_dir("del-all");
+        delete(&state, "del-all", options(true)).await.unwrap();
+        assert!(!layout::instance_dir("del-all").exists() && !not_kept.exists());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("msm-admin-test-{}-{}", name, std::process::id()));

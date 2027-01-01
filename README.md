@@ -13,7 +13,8 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Per-instance max RAM (`-Xmx`) from the Java settings, applied on next server start
 - [Updates](#updates) for the loader, Minecraft, modpacks, mods and datapacks: a backup first, a test start after, and undone automatically if the server doesn't start
 - Duplicate a stopped server — files, mods, config and world — e.g. to try a pack update on a copy first (player mod sharing starts off on the copy)
-- Delete a stopped server, optionally with its server files and backups (refuses to delete a folder another instance uses)
+- Delete a stopped server, optionally with its server files and backups (refuses to delete a folder another instance uses). Server files you keep are moved to `~/.local/share/msm/servers/<name>/`, unless you chose their folder yourself
+- Each server is [one folder](#where-servers-are-stored) you can move to another machine
 
 ### Web Dashboard
 - Works on phones as well as desktops: bottom navigation, full-size touch targets, and the browser's back button works
@@ -36,7 +37,8 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - Configurable retention (keep N most recent backups)
 - World-only or full-server backup
 - Restore from any listed backup — the server is made to match the backup exactly (files added since are removed), and MSM's version/loader/Java settings and mod list are put back too
-- Restoring first saves the current state as a backup, so a restore can be undone
+- Restore a full backup as a new server: one of an existing or deleted server, or a file downloaded from another MSM. Memory, schedules, alerts and the other settings come along
+- Restoring into an existing server first saves the current state as a backup, so a restore can be undone
 - Every modpack, loader, mod or datapack update first takes a full, labelled backup, with a one-click **Roll back** on the Backups page
 - Backups from before updates and restores are kept outside the normal rotation (newest 3)
 - A backup or update that wouldn't fit on the disk is refused before anything is touched
@@ -194,13 +196,15 @@ alert_below_gb = 25
 
 ### Adding a server instance
 
-**Option A — Setup wizard:** open the dashboard, click **Add server** and choose **New server**. Pick a loader and versions; the server is installed to `~/.local/share/msm/servers/<name>/` unless you enter a different directory.
+**Option A — Setup wizard:** open the dashboard, click **Add server** and choose **New server**. Pick a loader and versions; the server is installed to `~/.local/share/msm/instances/<name>/server/` unless you enter a different directory.
 
 **Option B — Modpack:** click **Add server** and choose **Modrinth modpack** or **FTB modpack**. MSM installs the loader and the pack's server files.
 
 **Option C — Existing server folder:** click **Add server** and choose **Existing server** to use a folder where it is.
 
-**Option D — Auto-discovery:** copy an existing NeoForge, Forge or Fabric server folder into `~/.local/share/msm/instances/`. The manager will detect it on the next scan (within 30 seconds), generate an `msm.toml` from `run.sh` and `server.properties`, and move the server files to `~/.local/share/msm/servers/<name>/`. For a large server, copy it elsewhere on the same disk first and then move it in, so MSM doesn't pick up a half-copied folder.
+**From a backup:** click **Add server** and choose **Backup**, then pick a backup or upload a `.tar.zst` file downloaded from MSM.
+
+**Option D — Auto-discovery:** copy an existing NeoForge, Forge or Fabric server folder into `~/.local/share/msm/instances/`. The manager will detect it on the next scan (within 30 seconds), generate an `msm.toml` from `run.sh` and `server.properties`, and move the server files into a `server/` folder below it. For a large server, copy it elsewhere on the same disk first and then move it in, so MSM doesn't pick up a half-copied folder.
 
 MSM reads the loader and its version from the server's files. For Fabric Loader 0.12.5 and older it can't tell the version; set `loader_version` in `~/.local/share/msm/instances/<name>/msm.toml` and restart MSM.
 
@@ -216,7 +220,7 @@ loader_version    = "21.1.172"
 port              = 25565
 
 [server]
-path = "/path/to/server"
+path = "/path/to/server"   # or "server" for a folder next to this file
 
 # Optional: use a specific Java installation
 # java_path = "/usr/lib/jvm/java-21-openjdk/bin/java"
@@ -237,6 +241,26 @@ delay_secs    = 10
 warning_secs  = 300
 # schedule    = "0 4 * * *"   # restart daily at 04:00 local time (cron, 5 or 6 fields)
 ```
+
+### Where servers are stored
+
+```
+~/.local/share/msm/
+├── instances/
+│   └── survival/          # everything about one server
+│       ├── msm.toml       # MSM's settings for it
+│       ├── mods.lock.toml
+│       └── server/        # run.sh, world, mods, configs …
+├── backups/
+│   └── survival/
+└── servers/               # files kept from servers you removed from MSM
+```
+
+To move a server to another machine, stop it and copy its folder into the other MSM's `instances/`. As with [auto-discovery](#adding-a-server-instance), copy a large one elsewhere on the same disk first and then move it in. Downloading a backup and choosing **Add server → Backup** on the other MSM works too, also while the server is running.
+
+To back up with your own tools, use the files in `backups/`, or copy `instances/` while no server is running: a copy of a running server's world may be damaged.
+
+Older MSM versions kept server files in `servers/`. MSM moves them into `instances/` when it starts. Servers in folders you chose yourself stay there, and so does one that can't be moved, e.g. because `servers/` is on another disk; the log says why. If a start script or Java option of yours has the old path written out, update it.
 
 ## Running
 
@@ -308,7 +332,7 @@ To update, run this in the cloned repository:
 git pull && docker compose up -d --build
 ```
 
-- **Data:** everything lives in the `msm-data` volume, mounted at `/data`. MSM's data directory is `/data/msm` (config, instances, backups). When creating a server with the setup wizard, use a directory under `/data`, e.g. `/data/msm/servers/survival`.
+- **Data:** everything lives in the `msm-data` volume, mounted at `/data`. MSM's data directory is `/data/msm` (config, instances, backups). When creating a server with the setup wizard, leave the directory blank, or use one under `/data` so it's kept in the volume.
 - **Config:** set the [environment variables](#environment-variables) under `environment:` in `docker-compose.yml`, or put a `config.toml` at `/data/msm/config.toml` (`docker compose cp config.toml msm:/data/msm/config.toml`, then restart).
 - **Time zone:** backup and restart schedules follow `TZ` in `docker-compose.yml`; containers use UTC without it.
 - **Ports:** `8080` is the dashboard; each Minecraft instance's port must also be published. Add a line under `ports:` for every port your instances use.

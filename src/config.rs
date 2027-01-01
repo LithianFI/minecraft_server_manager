@@ -458,9 +458,14 @@ impl InstanceConfig {
         }
     }
 
-    /// Writes the config to `<instance_dir>/msm.toml`.
+    /// Writes the config to `<instance_dir>/msm.toml`. A server inside that folder is saved with a
+    /// relative path, so the folder can be moved or copied to another machine.
     pub fn save(&self, instance_dir: &std::path::Path) -> Result<(), String> {
-        let content = toml::to_string_pretty(self).map_err(|e| format!("Failed to serialize config: {}", e))?;
+        let mut saved = self.clone();
+        if let Ok(relative) = self.server.path.strip_prefix(instance_dir) {
+            saved.server.path = if relative.as_os_str().is_empty() { PathBuf::from(".") } else { relative.to_path_buf() };
+        }
+        let content = toml::to_string_pretty(&saved).map_err(|e| format!("Failed to serialize config: {}", e))?;
         std::fs::write(instance_dir.join("msm.toml"), content).map_err(|e| format!("Failed to save msm.toml: {}", e))
     }
 }
@@ -656,6 +661,7 @@ pub async fn discover_instances() -> HashMap<String, crate::state::InstanceState
             instances.insert(id, state);
         }
     }
+    crate::layout::adopt_detached_servers(&mut instances);
 
     instances
 }
@@ -709,8 +715,7 @@ pub async fn load_instance_dir(path: &std::path::Path) -> Option<(String, crate:
     let mut resolved = config;
     resolved.server.path = server_path;
 
-    // Migrate instances where server files and MSM metadata share the same directory.
-    migrate_server_dir(path, &mut resolved).await;
+    crate::layout::separate_server_files(path, &mut resolved);
 
     Some((
         id.clone(),
@@ -718,22 +723,23 @@ pub async fn load_instance_dir(path: &std::path::Path) -> Option<(String, crate:
     ))
 }
 
+/// The port in server.properties, or else Minecraft's default.
+pub(crate) fn read_port(server: &std::path::Path) -> u16 {
+    std::fs::read_to_string(server.join("server.properties"))
+        .ok()
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("server-port=")?.trim().parse().ok()))
+        .unwrap_or(25565)
+}
+
 /// Returns Some(config) if the dir has a run.sh and looks like a Minecraft server.
-fn auto_detect_config(dir: &std::path::Path) -> Option<InstanceConfig> {
+pub(crate) fn auto_detect_config(dir: &std::path::Path) -> Option<InstanceConfig> {
     if !dir.join("run.sh").exists() {
         return None;
     }
 
     let id = dir.file_name()?.to_string_lossy().to_string();
 
-    let port = std::fs::read_to_string(dir.join("server.properties"))
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("server-port="))
-                .and_then(|l| l["server-port=".len()..].trim().parse::<u16>().ok())
-        })
-        .unwrap_or(25565);
+    let port = read_port(dir);
 
     let loader_info = detect_loader_info(dir);
     let minecraft_version = loader_info.as_ref()
@@ -892,60 +898,4 @@ fn fabric_loader_from_jar(jar: &std::path::Path) -> Option<String> {
     let (_, after) = manifest.split_once("net/fabricmc/fabric-loader/")?;
     let (version, _) = after.split_once('/')?;
     Some(version.to_string())
-}
-
-/// If server files and MSM metadata share the same directory (the old layout),
-/// move the server files out to `servers/{id}/` and update msm.toml in place.
-async fn migrate_server_dir(instance_dir: &std::path::Path, config: &mut InstanceConfig) {
-    if config.server.path != instance_dir {
-        return;
-    }
-
-    let id = match instance_dir.file_name() {
-        Some(n) => n.to_string_lossy().to_string(),
-        None => return,
-    };
-
-    let new_server_path = data_dir().join("servers").join(&id);
-
-    if new_server_path.exists() {
-        // Already migrated or a conflict — don't touch anything.
-        return;
-    }
-
-    if fs::create_dir_all(&new_server_path).await.is_err() {
-        tracing::warn!("Migration: could not create '{}'", new_server_path.display());
-        return;
-    }
-
-    // Move everything except MSM metadata files to the new location.
-    const KEEP: &[&str] = &["msm.toml", "mods.lock.toml"];
-    let mut entries = match fs::read_dir(instance_dir).await {
-        Ok(e) => e,
-        Err(_) => return,
-    };
-
-    while let Ok(Some(entry)) = entries.next_entry().await {
-        let name = entry.file_name();
-        if KEEP.contains(&name.to_string_lossy().as_ref()) {
-            continue;
-        }
-        let from = entry.path();
-        let to = new_server_path.join(&name);
-        if let Err(e) = fs::rename(&from, &to).await {
-            tracing::warn!("Migration: could not move '{}': {}", from.display(), e);
-        }
-    }
-
-    config.server.path = new_server_path.clone();
-
-    if let Err(e) = config.save(instance_dir) {
-        tracing::warn!("Migration of '{}': {}", id, e);
-    }
-
-    tracing::info!(
-        "Migrated instance '{}': server files moved to '{}'",
-        id,
-        new_server_path.display()
-    );
 }

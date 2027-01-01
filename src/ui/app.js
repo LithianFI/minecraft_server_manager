@@ -1583,6 +1583,107 @@ async function submitDuplicate(e) {
   }
 }
 
+// ─── New server from a backup ────────────────────────────────────────────────
+const UPLOAD_SOURCE = 'upload'
+let _backupSources = []   // what the select's options stand for, by index
+
+async function openFromBackupModal(chosen) {
+  const select = document.getElementById('from-backup-source')
+  select.innerHTML = '<option>Loading…</option>'
+  document.getElementById('from-backup-file').value = ''
+  document.getElementById('from-backup-name').value = ''
+  document.getElementById('from-backup-error').classList.add('hidden')
+  document.getElementById('from-backup-modal-backdrop').classList.remove('hidden')
+  let groups = []
+  try {
+    groups = await api('GET', '/api/backups')
+  } catch (err) {
+    showFromBackupError(err.message)
+  }
+  _backupSources = []
+  select.innerHTML = groups.map(backupGroupOptionsHTML).join('')
+    + `<option value="${UPLOAD_SOURCE}">Upload a backup file…</option>`
+  const index = chosen ? _backupSources.findIndex(s => s.id === chosen.id && s.filename === chosen.filename) : -1
+  if (index >= 0) select.value = String(index)
+  updateFromBackupSource()
+}
+
+function backupGroupOptionsHTML(group) {
+  // A server can't be made from just a world
+  const options = group.backups.filter(b => b.world_only !== true).map(b => {
+    _backupSources.push({ id: group.instance_id, filename: b.filename, name: group.display_name })
+    const details = [fmtDate(b.created_at), b.label, fmtSize(b.size_bytes)].filter(Boolean).join(' · ')
+    return `<option value="${_backupSources.length - 1}">${esc(details)}</option>`
+  })
+  const label = group.display_name ?? `${group.instance_id} (deleted)`
+  return options.length ? `<optgroup label="${esc(label)}">${options.join('')}</optgroup>` : ''
+}
+
+function updateFromBackupSource() {
+  const source = _backupSources[document.getElementById('from-backup-source').value]
+  const file   = document.getElementById('from-backup-file')
+  document.getElementById('from-backup-file-field').classList.toggle('hidden', !!source)
+  file.required = !source
+  // A deleted server can have its own name back
+  document.getElementById('from-backup-name').value = !source ? '' : source.name ? `${source.name} (restored)` : source.id
+}
+
+function closeFromBackupModal() {
+  document.getElementById('from-backup-modal-backdrop').classList.add('hidden')
+}
+
+function showFromBackupError(message) {
+  const el = document.getElementById('from-backup-error')
+  el.textContent = message
+  el.classList.remove('hidden')
+}
+
+async function submitFromBackup(e) {
+  e.preventDefault()
+  const btn    = document.getElementById('btn-from-backup-submit')
+  const name   = document.getElementById('from-backup-name').value.trim()
+  const source = _backupSources[document.getElementById('from-backup-source').value]
+  btn.disabled = true
+  btn.textContent = 'Restoring…'
+  document.getElementById('from-backup-error').classList.add('hidden')
+  try {
+    const { instance, warnings } = source
+      ? await api('POST', `/api/backups/${encodeURIComponent(source.id)}/${encodeURIComponent(source.filename)}/new-server`, { display_name: name })
+      : await uploadBackup(document.getElementById('from-backup-file').files[0], name, sent => {
+        btn.textContent = sent < 1 ? `Uploading ${Math.floor(sent * 100)}%` : 'Restoring…'
+      })
+    instances.set(instance.id, instance)
+    if (!logs.has(instance.id)) logs.set(instance.id, [])
+    renderServerList()
+    closeFromBackupModal()
+    navigate(instance.id, 'overview')
+    showToast(`${instance.display_name} is ready`, warnings.join(' ') || 'Start it when you like.', 'info', warnings.length ? 20000 : 5000)
+  } catch (err) {
+    showFromBackupError(err.message)
+  } finally {
+    btn.disabled = false
+    btn.textContent = 'Create server'
+  }
+}
+
+/** Uses XMLHttpRequest because fetch can't report upload progress. */
+function uploadBackup(file, name, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest()
+    xhr.open('POST', `/api/setup/restore-upload?${new URLSearchParams({ display_name: name })}`)
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream')
+    xhr.responseType = 'json'
+    xhr.upload.onprogress = ev => { if (ev.lengthComputable) onProgress(ev.loaded / ev.total) }
+    xhr.onerror = () => reject(new Error('The upload was interrupted'))
+    xhr.onload = () => {
+      if (xhr.status === 401) location.href = '/login'
+      if (xhr.status === 200) resolve(xhr.response)
+      else reject(new Error(xhr.response?.error ?? xhr.statusText))
+    }
+    xhr.send(file)
+  })
+}
+
 function openDeleteModal() {
   const inst = instances.get(detailId)
   if (!inst) return
@@ -1686,6 +1787,7 @@ function openBackupMenu(index, anchor) {
     { label: b.pinned ? 'Roll back…' : 'Restore…', onSelect: () => doRestore(b.filename),
       ...(isStopped(inst) ? {} : { isDisabled: true, hint: 'Stop the server first' }) },
     { label: 'Download', href: `/api/instances/${encodeURIComponent(detailId)}/backups/${encodeURIComponent(b.filename)}/download`, download: b.filename },
+    ...(b.world_only ? [] : [{ label: 'Restore as new server…', onSelect: () => openFromBackupModal({ id: detailId, filename: b.filename }) }]),
     ...(others.length ? [{ label: 'Copy to another server…', onSelect: () => openCopyMenu(b, anchor, others) }] : []),
     { label: 'Delete…', onSelect: () => doDeleteBackup(b), isDanger: true },
   ])
@@ -2338,7 +2440,7 @@ function updateSetupDirHint() {
   const name = document.getElementById('setup-name').value.trim()
   const dir  = document.getElementById('setup-dir').value.trim()
   document.getElementById('setup-dir-hint').textContent =
-    dir || !name ? '' : `Default: ~/.local/share/msm/servers/${slugify(name)}/`
+    dir || !name ? '' : `Default: ~/.local/share/msm/instances/${slugify(name)}/server/`
 }
 
 function closeSetupModal() {
@@ -2481,7 +2583,7 @@ function updateImportDirHint() {
     hint.textContent = ''
   } else {
     const id = slugify(name)
-    hint.textContent = `Default: ~/.local/share/msm/servers/${id}/`
+    hint.textContent = `Default: ~/.local/share/msm/instances/${id}/server/`
   }
 }
 
@@ -2712,7 +2814,7 @@ function updateFtbDirHint() {
     hint.textContent = ''
   } else {
     const id = slugify(name)
-    hint.textContent = `Default: ~/.local/share/msm/servers/${id}/`
+    hint.textContent = `Default: ~/.local/share/msm/instances/${id}/server/`
   }
 }
 

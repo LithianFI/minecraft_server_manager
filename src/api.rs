@@ -11,10 +11,10 @@ use crate::{
     backup::{self, BackupInfo},
     ban,
     ban::{BannedIp, BannedPlayer},
-    config::{data_dir, BackupConfig, DiscordNotifyConfig, FtbPack, InstanceConfig, InstanceMeta, RestartConfig, ServerConfig},
+    config::{BackupConfig, DiscordNotifyConfig, FtbPack, InstanceConfig, InstanceMeta, RestartConfig, ServerConfig},
     datapack_mgr,
     datapack_mgr::{DatapackEntry, DatapackSearchHit, DatapackUpdate},
-    ftb, instance, instance_admin, mod_mgr, modpack, pack_update, restart, setup, update, whitelist,
+    ftb, instance, instance_admin, mod_mgr, modpack, pack_update, restart, restore_new, setup, update, whitelist,
     mod_mgr::{ModEntry, ModSearchHit, ModUpdate},
     update::{UpdateRequest, UpdateStatus},
     whitelist::WhitelistEntry,
@@ -396,6 +396,44 @@ fn stream_file(file: tokio::fs::File) -> axum::body::Body {
         chunk.truncate(read);
         Ok::<_, std::io::Error>((read > 0).then_some((chunk, file)))
     }))
+}
+
+pub async fn list_all_backups(State(state): State<Arc<AppState>>) -> Json<Vec<backup::BackupGroup>> {
+    Json(backup::list_all_backups(&state).await)
+}
+
+#[derive(Deserialize)]
+pub struct NewServerQuery {
+    pub display_name: String,
+}
+
+/// Makes a new server from a backup; the backup's own server may have been deleted.
+pub async fn new_server_from_backup(
+    State(state): State<Arc<AppState>>,
+    Path((id, filename)): Path<(String, String)>,
+    Json(req): Json<NewServerQuery>,
+) -> ApiResult<Json<restore_new::NewServer>> {
+    let archive = backup::backup_path(&id, &filename).map_err(|e| err(StatusCode::NOT_FOUND, e))?;
+    run_to_completion(async move { restore_new::create(&state, &archive, &req.display_name).await })
+        .await
+        .map(Json)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
+}
+
+/// Makes a new server from a backup archive sent as the request body.
+pub async fn new_server_from_upload(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<NewServerQuery>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Body,
+) -> ApiResult<Json<restore_new::NewServer>> {
+    let size = headers.get("content-length").and_then(|v| v.to_str().ok()).and_then(|v| v.parse().ok());
+    restore_new::check_name(&state, &q.display_name).await.map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    let upload = restore_new::receive_upload(&state, body, size).await.map_err(|e| err(StatusCode::BAD_REQUEST, e))?;
+    run_to_completion(async move { restore_new::create(&state, upload.path(), &q.display_name).await })
+        .await
+        .map(Json)
+        .map_err(|e| err(StatusCode::BAD_REQUEST, e))
 }
 
 #[derive(Deserialize)]
@@ -1029,9 +1067,9 @@ pub async fn install_server(
         return Err(err(StatusCode::CONFLICT, format!("Instance '{}' already exists", id)));
     }
 
-    // Blank path → same location as imported servers: <data dir>/servers/<id>
+    // Blank path → same location as imported servers
     let server_path = if req.server_path.trim().is_empty() {
-        let dir = data_dir().join("servers").join(&id);
+        let dir = crate::layout::server_dir(&id);
         let in_use = std::fs::read_dir(&dir).map(|mut d| d.next().is_some()).unwrap_or(false);
         if in_use {
             return Err(err(

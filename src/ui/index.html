@@ -427,6 +427,7 @@
   <button class="option" onclick="startAddServer(openImportModal)"><svg class="icon"><use href="#i-download"/></svg><span><b>Modrinth modpack</b><span>Import a pack from Modrinth</span></span></button>
   <button class="option" onclick="startAddServer(openFtbModal)"><svg class="icon"><use href="#i-download"/></svg><span><b>FTB modpack</b><span>Search Feed the Beast packs</span></span></button>
   <button class="option" onclick="startAddServer(openAddModal)"><svg class="icon"><use href="#i-folder"/></svg><span><b>Existing server</b><span>Use a server folder already on this machine</span></span></button>
+  <button class="option" onclick="startAddServer(openFromBackupModal)"><svg class="icon"><use href="#i-backup"/></svg><span><b>Backup</b><span>Restore a backup as a new server</span></span></button>
   <form method="dialog" class="dialog-actions"><button class="btn-outline">Cancel</button></form>
 </dialog>
 
@@ -472,6 +473,39 @@
   </div>
 </div>
 
+<!-- ══════════════════════ SERVER FROM BACKUP MODAL ═══ -->
+<div id="from-backup-modal-backdrop" class="modal-backdrop hidden" onclick="if (event.target === event.currentTarget) closeFromBackupModal()">
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-header">
+      <h3>New server from a backup</h3>
+      <button class="btn-close" onclick="closeFromBackupModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <form onsubmit="submitFromBackup(event)">
+      <div class="modal-body">
+        <p class="settings-hint">Makes a separate server with the backup's files, world and settings. Other servers aren't changed.</p>
+        <div class="field">
+          <label for="from-backup-source">Backup</label>
+          <select id="from-backup-source" onchange="updateFromBackupSource()"></select>
+        </div>
+        <div id="from-backup-file-field" class="field hidden">
+          <label for="from-backup-file">Backup file</label>
+          <input id="from-backup-file" type="file" accept=".zst">
+          <span class="field-hint">A <code>.tar.zst</code> downloaded from MSM. Only use files you trust: the server in it runs on this machine.</span>
+        </div>
+        <div class="field">
+          <label for="from-backup-name">Display Name</label>
+          <input id="from-backup-name" type="text" required>
+        </div>
+        <div id="from-backup-error" class="error-msg hidden" role="alert"></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-outline" onclick="closeFromBackupModal()">Cancel</button>
+        <button id="btn-from-backup-submit" type="submit" class="btn-primary">Create server</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <!-- ══════════════════════ DUPLICATE INSTANCE MODAL ═══ -->
 <div id="duplicate-modal-backdrop" class="modal-backdrop hidden" onclick="if (event.target === event.currentTarget) closeDuplicateModal()">
   <div class="modal" role="dialog" aria-modal="true">
@@ -509,7 +543,7 @@
         <p class="settings-hint">Removes the server from MSM, along with its settings and stats history.</p>
         <div class="props-form">
           <label class="prop-row prop-row-check">
-            <span class="prop-label">Also delete server files and world</span>
+            <span class="prop-label">Also delete server files and world<span class="prop-hint">Otherwise they're kept in MSM's <code>servers</code> folder, or where they are if you chose the folder yourself</span></span>
             <input type="checkbox" id="delete-server-files">
           </label>
           <label class="prop-row prop-row-check">
