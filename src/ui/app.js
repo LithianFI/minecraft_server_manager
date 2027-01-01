@@ -53,6 +53,7 @@ function handleEvent(ev) {
       ev.instances.forEach(i => instances.set(i.id, i))
       instancesReady = true
       renderDiskBanner(ev.low_disks)
+      loadCloudStatus()
       renderServerList()
       refreshDetail(instances.get(detailId))
       applyRoute()
@@ -141,6 +142,16 @@ function handleEvent(ev) {
       showToast(instances.get(ev.instance_id)?.display_name ?? ev.instance_id, `Backup failed: ${ev.error}`, 'error')
       break
     }
+
+    case 'backup_checked':
+      if (ev.instance_id === detailId) loadBackups(detailId)
+      break
+    case 'backup_warning':
+      showToast(instances.get(ev.instance_id)?.display_name ?? ev.instance_id, ev.message, 'warning', 20000)
+      break
+    case 'cloud_changed':
+      loadCloudStatus()
+      break
 
     case 'metrics': {
       const inst = instances.get(ev.instance_id)
@@ -473,6 +484,7 @@ function openMoreMenu(anchor) {
     { label: 'Settings',           lead: icon('settings'), onSelect: () => goPage('settings') },
     { label: 'Whitelist and bans', lead: icon('shield'),   onSelect: openWhitelist },
     { label: 'Discord',            lead: icon('bell'),     onSelect: openDiscordNotifyModal },
+    { label: 'Cloud backups',      lead: icon('cloud'),    onSelect: openCloudModal },
     { label: 'Add server',         lead: icon('plus'),     onSelect: openAddServer },
     ...(canLogOut ? [{ label: 'Log out', lead: icon('logout'), onSelect: logout }] : []),
   ])
@@ -1583,6 +1595,88 @@ async function submitDuplicate(e) {
   }
 }
 
+// ─── Cloud backups ───────────────────────────────────────────────────────────
+let _cloud = null   // Proton Drive status
+
+async function loadCloudStatus() {
+  try {
+    _cloud = await api('GET', '/api/cloud')
+    renderCloud()
+  } catch { /* the page works without it */ }
+}
+
+function openCloudModal() {
+  document.getElementById('cloud-error').classList.add('hidden')
+  document.getElementById('cloud-modal-backdrop').classList.remove('hidden')
+  renderCloud()
+  loadCloudStatus()
+}
+
+function closeCloudModal() {
+  document.getElementById('cloud-modal-backdrop').classList.add('hidden')
+}
+
+function renderCloud() {
+  const [body, actions] = !_cloud ? ['<p class="empty-note">Loading…</p>', ''] : cloudViewHTML(_cloud)
+  document.getElementById('cloud-body').innerHTML    = body
+  document.getElementById('cloud-actions').innerHTML = actions
+}
+
+/** The dialog's text and buttons. */
+function cloudViewHTML(cloud) {
+  const error = cloud.error ? `<p class="error-msg">${esc(cloud.error)}</p>` : ''
+  if (!cloud.is_installed) return ['<p class="settings-hint">This needs Proton\'s Drive CLI, gpg and pass on the machine. MSM\'s Docker image has them.</p>', '']
+  if (!cloud.has_password) return ['<p class="settings-hint">Set a dashboard password first (see the README). The login gives access to your whole Proton Drive, so the dashboard mustn\'t be open to everyone.</p>', '']
+  if (cloud.login.state === 'signed_in') {
+    return [`<p class="settings-hint">Connected to Proton Drive. Backups go to the folder <b>MSM backups</b>. Turn uploads on for each server in its settings, under Automation.</p>
+      <div class="rows">${cloud.servers.map(s => cloudServerHTML(s, cloud.uploading)).join('')}</div>`,
+      '<button class="btn-outline" onclick="disconnectCloud()">Disconnect</button>']
+  }
+  if (cloud.login.state === 'waiting') {
+    const url = cloud.login.url
+    return [url
+      ? `<p class="settings-hint">Open Proton\'s sign-in page and log in there. This page continues by itself.</p>
+         <a class="btn-primary" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open Proton sign-in</a>`
+      : '<p class="empty-note">Preparing the sign-in…</p>',
+      '<button class="btn-outline" onclick="cloudAction(\'DELETE\', \'/api/cloud/login\')">Cancel</button>']
+  }
+  return [`${error}<p class="settings-hint">Keeps copies of your verified backups in your Proton Drive, end-to-end encrypted. You sign in on Proton\'s own page; MSM never sees your password.</p>
+    <p class="settings-hint">MSM then holds a login to your <b>whole</b> Proton Drive, stored on this machine. Anyone who takes over the machine could use it.</p>`,
+    '<button class="btn-primary" onclick="cloudAction(\'POST\', \'/api/cloud/login\')">Connect Proton Drive</button>']
+}
+
+function cloudServerHTML(server, uploading) {
+  const isUploading = uploading?.instance_id === server.instance_id
+  const newest = server.newest ? `Newest upload: ${fmtDate(server.newest.created_at)} · ${fmtSize(server.newest.size_bytes)}` : 'Nothing uploaded yet'
+  return `<div class="row">
+    <div class="row-main">
+      <div class="row-title">${esc(server.display_name)}</div>
+      <div class="row-sub">${esc(newest)}</div>
+      ${server.error ? `<div class="row-sub warn">Last upload failed: ${esc(server.error)}</div>` : ''}
+    </div>
+    <span class="tag ${isUploading || server.is_enabled ? 'tag-ok' : ''}">${isUploading ? 'Uploading…' : server.is_enabled ? 'On' : 'Off'}</span>
+  </div>`
+}
+
+async function cloudAction(method, path) {
+  const errorEl = document.getElementById('cloud-error')
+  errorEl.classList.add('hidden')
+  try {
+    await api(method, path)
+  } catch (err) {
+    errorEl.textContent = err.message
+    errorEl.classList.remove('hidden')
+  }
+  loadCloudStatus()
+}
+
+async function disconnectCloud() {
+  const isConfirmed = await askConfirm({
+    title: 'Disconnect Proton Drive?', body: 'Backups are no longer uploaded. The ones already there stay.', action: 'Disconnect',
+  })
+  if (isConfirmed) cloudAction('POST', '/api/cloud/logout')
+}
+
 // ─── New server from a backup ────────────────────────────────────────────────
 const UPLOAD_SOURCE = 'upload'
 let _backupSources = []   // what the select's options stand for, by index
@@ -1606,13 +1700,37 @@ async function openFromBackupModal(chosen) {
   const index = chosen ? _backupSources.findIndex(s => s.id === chosen.id && s.filename === chosen.filename) : -1
   if (index >= 0) select.value = String(index)
   updateFromBackupSource()
+  if (_cloud?.login.state === 'signed_in') addCloudSources(select)
+}
+
+/** Listing Proton Drive takes some seconds, so those backups are added when they arrive. */
+async function addCloudSources(select) {
+  const placeholder = new Option('Loading backups from Proton Drive…', '')
+  placeholder.disabled = true
+  select.add(placeholder)
+  const sources = _backupSources
+  try {
+    const groups = await api('GET', '/api/cloud/backups')
+    if (_backupSources !== sources) return   // the dialog was opened again
+    placeholder.remove()
+    const html = groups.map(group => {
+      const options = group.backups.map(b => {
+        sources.push({ id: group.instance_id, filename: b.filename, name: instances.get(group.instance_id)?.display_name, isCloud: true })
+        return `<option value="${sources.length - 1}">${esc(`${fmtDate(b.created_at)} · ${fmtSize(b.size_bytes)}`)}</option>`
+      })
+      return `<optgroup label="Proton Drive: ${esc(group.instance_id)}">${options.join('')}</optgroup>`
+    })
+    select.insertAdjacentHTML('beforeend', html.join(''))
+  } catch (err) {
+    placeholder.textContent = `Proton Drive: ${err.message}`
+  }
 }
 
 function backupGroupOptionsHTML(group) {
   // A server can't be made from just a world
   const options = group.backups.filter(b => b.world_only !== true).map(b => {
     _backupSources.push({ id: group.instance_id, filename: b.filename, name: group.display_name })
-    const details = [fmtDate(b.created_at), b.label, fmtSize(b.size_bytes)].filter(Boolean).join(' · ')
+    const details = [fmtDate(b.created_at), b.label, fmtSize(b.size_bytes), { verified: 'verified', unverified: 'not verified' }[b.health?.state]].filter(Boolean).join(' · ')
     return `<option value="${_backupSources.length - 1}">${esc(details)}</option>`
   })
   const label = group.display_name ?? `${group.instance_id} (deleted)`
@@ -1644,11 +1762,11 @@ async function submitFromBackup(e) {
   const name   = document.getElementById('from-backup-name').value.trim()
   const source = _backupSources[document.getElementById('from-backup-source').value]
   btn.disabled = true
-  btn.textContent = 'Restoring…'
+  btn.textContent = source?.isCloud ? 'Downloading and restoring…' : 'Restoring…'
   document.getElementById('from-backup-error').classList.add('hidden')
   try {
     const { instance, warnings } = source
-      ? await api('POST', `/api/backups/${encodeURIComponent(source.id)}/${encodeURIComponent(source.filename)}/new-server`, { display_name: name })
+      ? await api('POST', `/api/${source.isCloud ? 'cloud/' : ''}backups/${encodeURIComponent(source.id)}/${encodeURIComponent(source.filename)}/new-server`, { display_name: name })
       : await uploadBackup(document.getElementById('from-backup-file').files[0], name, sent => {
         btn.textContent = sent < 1 ? `Uploading ${Math.floor(sent * 100)}%` : 'Restoring…'
       })
@@ -1765,14 +1883,23 @@ function renderBackups() {
   renderBackupSummary()
 }
 
+const BACKUP_HEALTH_TAGS = {
+  checking: '<span class="tag" title="MSM waits to see that the server keeps running before it trusts this backup">Checking…</span>',
+  verified: '<span class="tag tag-ok" title="The server ran properly with these files, and the backup can be read back completely">Verified</span>',
+}
+
 function backupRowHTML(b, index) {
   const kind = b.world_only === true ? 'World only' : b.world_only === false ? 'Whole server' : null
   const meta = [fmtSize(b.size_bytes), kind, b.label ? b.filename : null].filter(Boolean).join(' · ')
+  const problem = b.health?.state === 'unverified' ? `<div class="row-sub warn">Not verified: ${esc(b.health.reason)}.</div>` : ''
   return `<div class="row">
     <div class="row-main">
       <div class="row-title">${esc(b.label || fmtDate(b.created_at))}</div>
       <div class="row-sub">${b.label ? esc(fmtDate(b.created_at)) + ' · ' : ''}${esc(meta)}</div>
+      ${problem}
     </div>
+    ${BACKUP_HEALTH_TAGS[b.health?.state] ?? ''}
+    ${b.is_uploaded ? '<span class="tag">In cloud</span>' : ''}
     ${b.pinned ? '<span class="tag tag-warn" title="Backups from before an update or restore are kept outside the normal rotation (newest 3)">Kept</span>' : ''}
     <button class="btn-icon" onclick="openBackupMenu(${index}, this)" aria-label="Actions for this backup">${icon('dots')}</button>
   </div>`
@@ -1787,6 +1914,8 @@ function openBackupMenu(index, anchor) {
     { label: b.pinned ? 'Roll back…' : 'Restore…', onSelect: () => doRestore(b.filename),
       ...(isStopped(inst) ? {} : { isDisabled: true, hint: 'Stop the server first' }) },
     { label: 'Download', href: `/api/instances/${encodeURIComponent(detailId)}/backups/${encodeURIComponent(b.filename)}/download`, download: b.filename },
+    ...(_cloud?.login.state === 'signed_in' && !b.is_uploaded ? [{ label: 'Upload to Proton Drive', onSelect: () => doUploadBackup(b),
+      ...(b.health?.state === 'verified' ? {} : { isDisabled: true, hint: 'Only verified backups' }) }] : []),
     ...(b.world_only ? [] : [{ label: 'Restore as new server…', onSelect: () => openFromBackupModal({ id: detailId, filename: b.filename }) }]),
     ...(others.length ? [{ label: 'Copy to another server…', onSelect: () => openCopyMenu(b, anchor, others) }] : []),
     { label: 'Delete…', onSelect: () => doDeleteBackup(b), isDanger: true },
@@ -1844,6 +1973,15 @@ async function doDeleteBackup(b) {
     if (detailId === id) renderBackups()
   } catch (e) {
     setBackupMsg('Delete failed: ' + e.message, 'error')
+  }
+}
+
+async function doUploadBackup(b) {
+  try {
+    await api('POST', `/api/instances/${detailId}/backups/${encodeURIComponent(b.filename)}/upload`)
+    setBackupMsg('The backup will be uploaded to Proton Drive.', 'success')
+  } catch (e) {
+    setBackupMsg('Upload failed: ' + e.message, 'error')
   }
 }
 
@@ -4286,6 +4424,8 @@ async function loadBackupConfig(id) {
   document.getElementById('backup-schedule').value     = data.schedule ?? ''
   document.getElementById('backup-keep').value         = data.keep_count ?? 10
   document.getElementById('backup-world-only').checked = !!data.world_only
+  document.getElementById('backup-cloud').checked      = data.cloud
+  document.getElementById('backup-cloud-keep').value   = data.cloud_keep
 }
 
 async function saveBackupConfig(id) {
@@ -4294,6 +4434,8 @@ async function saveBackupConfig(id) {
     schedule:   document.getElementById('backup-schedule').value.trim() || null,
     keep_count: parseInt(document.getElementById('backup-keep').value, 10),
     world_only: document.getElementById('backup-world-only').checked,
+    cloud:      document.getElementById('backup-cloud').checked,
+    cloud_keep: parseInt(document.getElementById('backup-cloud-keep').value, 10),
   })
   fetchBackupConfig(id)
 }

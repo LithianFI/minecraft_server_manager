@@ -75,6 +75,9 @@ pub async fn duplicate(
     config.instance.name = new_id.to_string();
     config.instance.display_name = Some(display_name.to_string());
     config.server.path = new_server.clone();
+    if let Some(backup) = config.backup.as_mut() {
+        backup.cloud = false;
+    }
     // A copy is usually a test server: don't hand its pack to players until sharing is
     // switched on again, which also issues it a fresh link
     if let Some(dist) = config.distribution.as_mut() {

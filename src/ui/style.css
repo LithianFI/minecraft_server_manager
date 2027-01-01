@@ -175,6 +175,8 @@ input[type=checkbox]:disabled { opacity: .5; }
 
 .tag, .mod-tag { display: inline-block; padding: 2px 8px; background: var(--control); color: var(--text-dim); border-radius: 6px; font-size: 13px; white-space: nowrap; }
 .tag-warn { color: var(--amber); }
+.tag-ok { color: var(--green); }
+.row-sub.warn { color: var(--amber); }
 
 .toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 16px; }
 .toolbar-search { flex: 1 1 220px; width: auto !important; }

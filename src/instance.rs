@@ -71,6 +71,7 @@ async fn claim_start(state: &AppState, instance_id: &str, kind: StartKind) -> Re
         inst.run_id += 1;
         inst.status = InstanceStatus::Starting;
         inst.started_at = Some(chrono::Utc::now());
+        inst.ready_at = None;
         inst.players.clear();
         inst.log_buffer.clear();
         let id = inst.run_id;
@@ -259,6 +260,13 @@ async fn run_instance_task(
     mut stdin_rx: mpsc::UnboundedReceiver<String>,
 ) {
     let run_sh = server_path.join("run.sh");
+    let files = {
+        let server = server_path.clone();
+        tokio::task::spawn_blocking(move || crate::verify::fingerprint(&server)).await.unwrap_or(0)
+    };
+    if let Some(inst) = state.instances.write().await.get_mut(&instance_id) {
+        inst.files_at_start = files;
+    }
 
     let mut cmd = Command::new("bash");
     cmd.arg(&run_sh)
@@ -351,6 +359,12 @@ async fn run_instance_task(
         _ => InstanceStatus::Crashed,
     };
 
+    // Some crashes still end with a success exit code, but leave a report
+    let is_clean = final_status == InstanceStatus::Stopped && {
+        let since = state.instances.read().await.get(&instance_id).and_then(|i| i.started_at).map_or(0, |t| t.timestamp());
+        !crate::crash::has_report(&server_path, since)
+    };
+
     // Find out why it crashed before the run's state is reset
     let crash = if final_status == InstanceStatus::Crashed {
         let (since, log_lines) = {
@@ -375,9 +389,16 @@ async fn run_instance_task(
             if crash.is_some() {
                 inst.last_crash = crash.clone();
             }
+            inst.last_run = Some(crate::verify::RunEnd {
+                run_id: inst.run_id,
+                is_clean,
+                ran_for: crate::verify::uptime(inst),
+                files: inst.files_at_start,
+            });
             inst.status = final_status.clone();
             inst.players.clear();
             inst.started_at = None;
+            inst.ready_at = None;
             inst.ram_mb = None;
             inst.tps = None;
             inst.cpu_pct = None;
@@ -443,6 +464,7 @@ async fn process_log_line(state: &AppState, instance_id: &str, line: &str) {
             let mut instances = state.instances.write().await;
             if let Some(inst) = instances.get_mut(instance_id) {
                 inst.restart_attempts = 0;
+                inst.ready_at = Some(chrono::Utc::now());
                 (inst.config.server.path.clone(), inst.instance_dir.clone())
             } else {
                 return;
@@ -797,6 +819,7 @@ pub(crate) mod tests {
                 .unwrap(),
             metrics_db: crate::metrics_db::MetricsDb::open_memory(),
             disk_space: crate::disk::tests::plenty,
+            cloud: crate::cloud::tests::signed_out(),
             low_disks: Default::default(),
         });
         (state, dir)

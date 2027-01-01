@@ -320,7 +320,7 @@ async fn backup_cmd(ctx: Context<'_>) -> Result<(), Error> {
         return Ok(());
     };
     ctx.say(format!("💾 Backup of **{}** started…", display)).await?;
-    tokio::spawn(backup::trigger_backup(state, id));
+    tokio::spawn(backup::trigger_backup(state, id, false));
     Ok(())
 }
 
@@ -760,6 +760,8 @@ async fn notify_task(
                     }
                     WsEvent::BackupFailed { instance_id, error } if cfg.backup_failed =>
                         Some(format!("⚠️ Backup of **{}** failed: {}", instance_id, error)),
+                    WsEvent::BackupWarning { instance_id, message } if cfg.backup_failed =>
+                        Some(format!("⚠️ Backups of **{}**: {}", instance_id, message)),
                     WsEvent::HealthAlert { instance_id, kind, message } if cfg.health_alerts => {
                         let icon = if kind == "tps" { "⚠️" } else { "🔥" };
                         Some(format!("{} **{}** health alert: {}", icon, instance_id, message))

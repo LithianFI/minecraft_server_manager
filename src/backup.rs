@@ -15,6 +15,7 @@ use crate::datapack_mgr::{self, DatapackLock};
 use crate::mod_mgr::{self, ModLock};
 use crate::scheduler::parse_cron;
 use crate::state::{AppState, InstanceStatus, WsEvent};
+use crate::verify::{self, Health};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BackupInfo {
@@ -27,6 +28,11 @@ pub struct BackupInfo {
     pub pinned: bool,
     /// None for backups made before MSM recorded this
     pub world_only: Option<bool>,
+    pub scheduled: bool,
+    /// Whether it's known to hold a working server; None if that wasn't checked
+    pub health: Option<Health>,
+    /// Filled in by the API
+    pub is_uploaded: bool,
 }
 
 /// Stored next to each archive as `<archive>.json`.
@@ -38,6 +44,10 @@ struct BackupMeta {
     pinned: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     world_only: Option<bool>,
+    #[serde(default)]
+    scheduled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    health: Option<Health>,
 }
 
 /// The instance settings that must match the server files, so a rollback puts them back too.
@@ -90,7 +100,7 @@ fn new_backup_filename(dir: &Path) -> String {
     }
 }
 
-fn parse_backup_timestamp(filename: &str) -> Option<i64> {
+pub fn parse_backup_timestamp(filename: &str) -> Option<i64> {
     let stem = filename.strip_suffix(".tar.zst")?;
     // Try with seconds first, then without
     if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(stem, "%Y-%m-%d_%H-%M-%S") {
@@ -123,6 +133,9 @@ pub fn list_backups(instance_id: &str) -> Vec<BackupInfo> {
                 label: meta.label,
                 pinned: meta.pinned,
                 world_only: meta.world_only,
+                scheduled: meta.scheduled,
+                health: meta.health,
+                is_uploaded: false,
             });
         }
     }
@@ -157,10 +170,12 @@ pub async fn list_all_backups(state: &AppState) -> Vec<BackupGroup> {
     groups
 }
 
-pub async fn trigger_backup(state: Arc<AppState>, instance_id: String) {
-    match do_create_backup(&state, &instance_id).await {
-        Ok(info) => {
+/// Makes a backup, then checks that it's a working server.
+pub async fn trigger_backup(state: Arc<AppState>, instance_id: String, scheduled: bool) {
+    match create_regular(&state, &instance_id, scheduled).await {
+        Ok((info, run_id)) => {
             tracing::info!("Backup created: {}/{}", instance_id, info.filename);
+            verify::check_backup(&state, &instance_id, &info, run_id, &verify::LIMITS).await;
         }
         Err(e) => {
             tracing::error!("Backup failed for '{}': {}", instance_id, e);
@@ -173,9 +188,42 @@ pub async fn trigger_backup(state: Arc<AppState>, instance_id: String) {
 }
 
 /// Backs up a running or stopped server with its configured backup settings.
-pub async fn do_create_backup(state: &AppState, instance_id: &str) -> Result<BackupInfo, String> {
+/// Returns the run that was backed up too, unless the server was stopped.
+pub async fn create_regular(state: &AppState, instance_id: &str, scheduled: bool) -> Result<(BackupInfo, Option<u64>), String> {
     let reservation = reserve(state, instance_id).await?;
-    create_backup(state, instance_id, BackupKind::Regular, reservation.run_id).await
+    let info = create_backup(state, instance_id, BackupKind::Regular { scheduled }, reservation.run_id).await?;
+    Ok((info, reservation.run_id))
+}
+
+#[cfg(test)]
+pub async fn do_create_backup(state: &AppState, instance_id: &str) -> Result<BackupInfo, String> {
+    create_regular(state, instance_id, false).await.map(|(info, _)| info)
+}
+
+/// Records what a backup's check found.
+pub fn set_health(state: &AppState, instance_id: &str, filename: &str, health: Health) {
+    // It may have been deleted meanwhile
+    let Ok(path) = backup_path(instance_id, filename) else { return };
+    let meta = BackupMeta { health: Some(health), ..read_meta(&path) };
+    if let Err(e) = write_meta(&path, &meta) {
+        tracing::warn!("{}/{}: {}", instance_id, filename, e);
+    }
+    let _ = state.log_tx.send(WsEvent::BackupChecked { instance_id: instance_id.to_string() });
+}
+
+/// Checks that were cut short when MSM stopped can't be finished: the server was stopped too.
+fn end_interrupted_checks(backups_root: &Path) {
+    let Ok(dirs) = fs::read_dir(backups_root) else { return };
+    for dir in dirs.flatten() {
+        let id = dir.file_name().to_string_lossy().into_owned();
+        for info in list_backups(&id).into_iter().filter(|b| b.health == Some(Health::Checking)) {
+            let path = dir.path().join(&info.filename);
+            let health = Some(Health::Unverified { reason: "MSM was restarted during the check".to_string() });
+            if let Err(e) = write_meta(&path, &BackupMeta { health, ..read_meta(&path) }) {
+                tracing::warn!("{}: {}", path.display(), e);
+            }
+        }
+    }
 }
 
 /// A full, pinned backup taken before an update, so the update can be rolled back completely:
@@ -230,7 +278,7 @@ async fn reserve(state: &AppState, instance_id: &str) -> Result<Reservation, Str
 
 enum BackupKind {
     /// Follows the instance's backup settings
-    Regular,
+    Regular { scheduled: bool },
     Pinned {
         label: String,
         world_only: bool,
@@ -258,7 +306,7 @@ async fn plan_backup(state: &AppState, instance_id: &str, kind: &BackupKind) -> 
     let backup = inst.config.backup.as_ref();
     let meta = &inst.config.instance;
     let world_only = match kind {
-        BackupKind::Regular => backup.is_some_and(|b| b.world_only),
+        BackupKind::Regular { .. } => backup.is_some_and(|b| b.world_only),
         BackupKind::Pinned { world_only, .. } => *world_only,
     };
     let dir = &inst.instance_dir;
@@ -367,11 +415,12 @@ async fn create_backup(state: &AppState, instance_id: &str, kind: BackupKind, ru
         .map_err(|e| format!("Backup task panicked: {}", e))?
         .map_err(|e| format!("Failed to create archive: {}", e))?;
 
+    let scheduled = matches!(kind, BackupKind::Regular { scheduled: true });
     let (label, protect) = match kind {
-        BackupKind::Regular => (None, None),
+        BackupKind::Regular { .. } => (None, None),
         BackupKind::Pinned { label, protect, .. } => (Some(label), protect),
     };
-    let meta = BackupMeta { pinned: label.is_some(), label, world_only: Some(world_only) };
+    let meta = BackupMeta { pinned: label.is_some(), label, world_only: Some(world_only), scheduled, health: None };
     write_meta(&output_path, &meta)?;
     apply_retention(instance_id, keep_count, protect.as_deref());
 
@@ -387,6 +436,9 @@ async fn create_backup(state: &AppState, instance_id: &str, kind: BackupKind, ru
         label: meta.label,
         pinned: meta.pinned,
         world_only: Some(world_only),
+        scheduled,
+        health: None,
+        is_uploaded: false,
     })
 }
 
@@ -496,8 +548,10 @@ fn remove_partial_archives(backups_root: &Path) {
 fn create_tar_zst(source: &Path, output: &Path, world_only: bool, manifest: &[u8]) -> Result<u64, String> {
     let out_file =
         File::create(output).map_err(|e| format!("Failed to create backup file: {}", e))?;
-    let encoder = zstd::Encoder::new(out_file, 3)
+    let mut encoder = zstd::Encoder::new(out_file, 3)
         .map_err(|e| format!("zstd encoder error: {}", e))?;
+    // Lets the check find damage
+    encoder.include_checksum(true).map_err(|e| format!("zstd encoder error: {}", e))?;
     let mut archive = tar::Builder::new(encoder);
     archive.follow_symlinks(false);
 
@@ -591,13 +645,15 @@ pub async fn copy_backup(src_instance: &str, filename: &str, dst_instance: &str)
 
 /// Keeps the newest `keep_count` regular backups and the newest [`KEEP_PINNED`] pinned ones;
 /// the two are counted separately so routine backups never push out a pre-update backup.
-/// `protect` is kept whatever its age.
+/// `protect` and the newest verified backup are kept whatever their age: when a server breaks
+/// without anyone noticing, that one is the way back.
 fn apply_retention(instance_id: &str, keep_count: usize, protect: Option<&str>) {
     let backups = list_backups(instance_id); // newest first
     let (pinned, regular): (Vec<_>, Vec<_>) = backups.iter().partition(|b| b.pinned);
+    let newest_verified = backups.iter().find(|b| b.health == Some(Health::Verified)).map(|b| b.filename.as_str());
     let dir = backup_dir(instance_id);
     let expired = regular.iter().skip(keep_count).chain(pinned.iter().skip(KEEP_PINNED));
-    for backup in expired.filter(|b| protect != Some(b.filename.as_str())) {
+    for backup in expired.filter(|b| ![protect, newest_verified].contains(&Some(b.filename.as_str()))) {
         let path = dir.join(&backup.filename);
         if let Err(e) = fs::remove_file(&path) {
             tracing::warn!("Failed to delete old backup {}: {}", backup.filename, e);
@@ -882,6 +938,7 @@ fn clean_restore(backup: &Path, server: &Path, world_only: bool) -> Result<(), S
 pub fn start_schedulers(state: Arc<AppState>) {
     // Before the scheduler starts, so no backup can be in progress
     remove_partial_archives(&data_dir().join("backups"));
+    end_interrupted_checks(&data_dir().join("backups"));
     tokio::spawn(run_backup_scheduler(state));
 }
 
@@ -936,7 +993,7 @@ async fn run_backup_scheduler(state: Arc<AppState>) {
             }
 
             tracing::info!("Running scheduled backup for '{}'", instance_id);
-            tokio::spawn(trigger_backup(state.clone(), instance_id));
+            tokio::spawn(trigger_backup(state.clone(), instance_id, true));
         }
 
         last_check = now;

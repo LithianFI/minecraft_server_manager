@@ -35,6 +35,8 @@ A self-hosted Minecraft server manager built in Rust. Runs a local web dashboard
 - zstd-compressed tar archives
 - Scheduled backups while the server is running (daily at 03:00 unless you set another cron schedule), or on demand
 - Configurable retention (keep N most recent backups)
+- [Checks that each backup is a working server](#verified-backups), and never rotates out the newest one that is
+- Optional encrypted copies in your [Proton Drive](#cloud-backups), which you can restore from on a new machine
 - World-only or full-server backup
 - Restore from any listed backup — the server is made to match the backup exactly (files added since are removed), and MSM's version/loader/Java settings and mod list are put back too
 - Restore a full backup as a new server: one of an existing or deleted server, or a file downloaded from another MSM. Memory, schedules, alerts and the other settings come along
@@ -294,6 +296,35 @@ An update needs free disk space for the backup plus another copy of the server, 
 - `server.properties`, player lists and the world are never replaced.
 
 For FTB packs imported before MSM recorded the pack, choose the pack and installed version once under **Update version** → **Is this server from an FTB modpack?**
+
+## Verified backups
+
+A backup of a broken server is no use, so MSM checks every automatic and manual backup. It's marked **Verified** when:
+
+- the server ran for at least 15 minutes, 10 of them after the backup, and didn't crash
+- it crashed at most twice in the last day
+- its mods and start files hadn't been changed since it was started, so they're known to work
+- the whole backup file could be read back, and has a readable world in it
+
+Otherwise the **Backups** page says what was wrong, and Discord too if the server was running. The newest verified backup is never rotated out, so a server that breaks unnoticed can't push out your last good copy. You're also warned when a server in use, or one that has crashed, has had no verified backup for 3 days (longer if its backups are less often than daily).
+
+MSM doesn't start the backup itself to test it. The best test is still to restore one as a new server now and then.
+
+## Cloud backups
+
+MSM can copy verified backups to Proton Drive with [Proton's own command-line tool](https://proton.me/blog/proton-drive-cli). They're end-to-end encrypted.
+
+1. Set a [dashboard password](#dashboard-password).
+2. Open **Cloud backups**, choose **Connect Proton Drive** and sign in on Proton's page.
+3. In the server's **Settings → Automation → Backups**, turn on **Upload to Proton Drive**.
+
+Each automatic backup is uploaded to `MSM backups/<server>/` once it's verified. The newest 7 are kept unless you change that; older ones are deleted for good, but only if MSM uploaded them. You can also upload a verified backup from its menu. A failed upload is tried 3 times before you're warned.
+
+To restore one, choose **Add server → Backup**. This works on a new MSM too, after connecting it.
+
+- **The login covers your whole Proton Drive**, and Proton has no way to limit it. It's stored in `~/.local/share/msm/cloud/` along with its key, so protect that folder and any copies of it.
+- **Uploads can use all of your upload bandwidth**, which players may notice. Schedule backups for a quiet time.
+- Without Docker, install [`proton-drive`](https://proton.me/download/drive/cli/index.html) 0.9.0, `gpg` and `pass` yourself.
 
 ## Sharing mods with players
 

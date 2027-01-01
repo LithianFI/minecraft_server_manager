@@ -202,6 +202,10 @@ pub async fn require_auth(State(state): State<Arc<AppState>>, req: Request, next
     }
 }
 
+pub fn has_password(state: &AppState) -> bool {
+    password(state).is_some()
+}
+
 pub fn warn_if_open(state: &AppState) {
     if password(state).is_none() {
         tracing::warn!(

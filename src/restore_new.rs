@@ -94,6 +94,14 @@ async fn fill(state: &Arc<AppState>, archive: &Path, id: &str, display_name: &st
     config.server.path = server.clone();
     replace_missing_java(&mut config, &mut warnings).await;
     unshare_used_link(state, &mut config, &mut warnings).await;
+    let is_copy = match &manifest {
+        Some(m) => state.instances.read().await.contains_key(&m.instance_id),
+        None => false,
+    };
+    if let Some(backup) = config.backup.as_mut().filter(|b| b.cloud && is_copy) {
+        backup.cloud = false;
+        warnings.push("Cloud uploads are off, because the original server still has them.".to_string());
+    }
 
     let (mods, datapacks) = manifest.map_or((None, None), |m| (m.mods, m.datapacks));
     if let Err(e) = backup::restore_mod_list(state, &server, &instance_dir, mods).await {
@@ -165,7 +173,7 @@ async fn unshare_used_link(state: &AppState, config: &mut InstanceConfig, warnin
 
 // ── Uploads ───────────────────────────────────────────────────────────────────
 
-fn uploads_dir() -> PathBuf {
+pub fn uploads_dir() -> PathBuf {
     data_dir().join("cache").join("uploads")
 }
 
@@ -177,18 +185,30 @@ pub fn remove_leftover_uploads() {
     }
 }
 
-/// An uploaded archive, deleted when dropped — also when the browser disconnects halfway.
+/// A received archive in a folder of its own, deleted when dropped — also when the browser
+/// disconnects halfway.
 pub struct Upload(PathBuf);
 
 impl Upload {
+    /// Creates the folder for a file called `filename`.
+    pub fn new(filename: &str) -> Result<Self, String> {
+        let dir = uploads_dir().join(chrono::Utc::now().timestamp_micros().to_string());
+        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create '{}': {}", dir.display(), e))?;
+        Ok(Upload(dir.join(filename)))
+    }
+
     pub fn path(&self) -> &Path {
         &self.0
+    }
+
+    pub fn dir(&self) -> &Path {
+        self.0.parent().unwrap_or(&self.0)
     }
 }
 
 impl Drop for Upload {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_dir_all(self.dir());
     }
 }
 
@@ -197,8 +217,7 @@ pub async fn receive_upload(state: &AppState, body: axum::body::Body, size: Opti
     let dir = uploads_dir();
     disk::ensure_fits(state.disk_space, "this upload", &[(&dir, size.unwrap_or(0))])?;
     let context = |e: std::io::Error| format!("Couldn't save the upload: {}", e);
-    tokio::fs::create_dir_all(&dir).await.map_err(context)?;
-    let upload = Upload(dir.join(format!("{}.tar.zst", chrono::Utc::now().timestamp_micros())));
+    let upload = Upload::new("upload.tar.zst")?;
     let mut file = tokio::fs::File::create_new(&upload.0).await.map_err(context)?;
     let mut chunks = body.into_data_stream();
     while let Some(chunk) = chunks.next().await {

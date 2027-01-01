@@ -547,11 +547,18 @@ pub struct BackupConfig {
     pub schedule: Option<String>,
     pub keep_count: usize,
     pub world_only: bool,
+    /// Upload verified scheduled backups to the cloud
+    #[serde(default)]
+    pub cloud: bool,
+    #[serde(default = "default_cloud_keep")]
+    pub cloud_keep: usize,
 }
+
+fn default_cloud_keep() -> usize { 7 }
 
 impl Default for BackupConfig {
     fn default() -> Self {
-        BackupConfig { enabled: false, schedule: None, keep_count: 10, world_only: false }
+        BackupConfig { enabled: false, schedule: None, keep_count: 10, world_only: false, cloud: false, cloud_keep: default_cloud_keep() }
     }
 }
 

@@ -41,6 +41,11 @@ pub struct InstanceState {
     pub status: InstanceStatus,
     pub players: HashSet<String>,
     pub started_at: Option<DateTime<Utc>>,
+    /// When it became ready for players
+    pub ready_at: Option<DateTime<Utc>>,
+    /// The mods and start files this run was started with (see verify.rs)
+    pub files_at_start: u64,
+    pub last_run: Option<crate::verify::RunEnd>,
     pub log_buffer: VecDeque<LogLine>,
     pub ram_mb: Option<u64>,
     pub tps: Option<f32>,
@@ -76,6 +81,9 @@ impl InstanceState {
             status: InstanceStatus::Stopped,
             players: HashSet::new(),
             started_at: None,
+            ready_at: None,
+            files_at_start: 0,
+            last_run: None,
             log_buffer: VecDeque::new(),
             ram_mb: None,
             tps: None,
@@ -190,6 +198,17 @@ pub enum WsEvent {
         instance_id: String,
         error: String,
     },
+    /// A backup's check began or finished
+    BackupChecked {
+        instance_id: String,
+    },
+    /// Backups aren't protecting a server as they should
+    BackupWarning {
+        instance_id: String,
+        message: String,
+    },
+    /// The cloud login or an upload changed
+    CloudChanged,
     Metrics {
         instance_id: String,
         ram_mb: u64,
@@ -303,6 +322,7 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     pub metrics_db: crate::metrics_db::MetricsDb,
     pub disk_space: crate::disk::SpaceReader,
+    pub cloud: crate::cloud::Cloud,
     /// Disks that are nearly full
     pub low_disks: RwLock<Vec<crate::disk::LowDisk>>,
 }

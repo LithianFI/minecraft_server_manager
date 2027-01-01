@@ -40,6 +40,11 @@ pub fn read_report(server_path: &Path, file: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
+/// Whether the server wrote a crash report at or after `since` (unix seconds).
+pub fn has_report(server_path: &Path, since: i64) -> bool {
+    newest_report(&server_path.join("crash-reports"), since).is_some()
+}
+
 fn newest_report(dir: &Path, since: i64) -> Option<(String, String)> {
     let newest = std::fs::read_dir(dir)
         .ok()?

@@ -3,6 +3,8 @@ mod auth;
 mod backup;
 mod ban;
 mod config;
+mod cloud;
+mod cloud_api;
 mod crash;
 mod discord;
 mod disk;
@@ -20,6 +22,7 @@ mod datapack_mgr;
 mod mod_mgr;
 mod modpack;
 mod pack_update;
+mod proton;
 mod restart;
 mod restore_new;
 mod scheduler;
@@ -28,6 +31,7 @@ mod sse;
 mod state;
 mod update;
 mod update_check;
+mod verify;
 mod whitelist;
 
 use std::net::SocketAddr;
@@ -122,6 +126,7 @@ async fn main() {
         http_client,
         metrics_db,
         disk_space: disk::read_space,
+        cloud: cloud::Cloud::new(proton::ProtonCli::default()),
         low_disks: Default::default(),
     });
 
@@ -159,6 +164,12 @@ async fn main() {
         .route("/api/instances/{id}/backups/{filename}/download", get(api::download_backup))
         .route("/api/instances/{id}/backups/{filename}/copy", post(api::copy_backup))
         .route("/api/instances/{id}/backups/{filename}", axum::routing::delete(api::delete_backup))
+        .route("/api/cloud", get(cloud_api::status))
+        .route("/api/cloud/login", post(cloud_api::login).delete(cloud_api::cancel_login))
+        .route("/api/cloud/logout", post(cloud_api::logout))
+        .route("/api/cloud/backups", get(cloud_api::list_backups))
+        .route("/api/cloud/backups/{id}/{filename}/new-server", post(cloud_api::new_server))
+        .route("/api/instances/{id}/backups/{filename}/upload", post(cloud_api::upload_backup))
         .route("/api/backups", get(api::list_all_backups))
         .route("/api/backups/{id}/{filename}/new-server", post(api::new_server_from_backup))
         .route("/api/setup/restore-upload", post(api::new_server_from_upload))
@@ -238,6 +249,8 @@ async fn main() {
 
     restore_new::remove_leftover_uploads();
     backup::start_schedulers(state.clone());
+    verify::start_monitor(state.clone());
+    cloud::start_uploader(state.clone());
     restart::start_restart_schedulers(state.clone());
     scheduler::start_command_schedulers(state.clone());
     start_instance_watcher(state.clone());

@@ -26,16 +26,16 @@ pub struct ApiError {
     pub error: String,
 }
 
-type ApiResult<T> = Result<T, (StatusCode, Json<ApiError>)>;
+pub type ApiResult<T> = Result<T, (StatusCode, Json<ApiError>)>;
 
-fn err(code: StatusCode, msg: impl ToString) -> (StatusCode, Json<ApiError>) {
+pub fn err(code: StatusCode, msg: impl ToString) -> (StatusCode, Json<ApiError>) {
     (code, Json(ApiError { error: msg.to_string() }))
 }
 
 /// Runs work in its own task: a handler is dropped halfway when the browser disconnects,
 /// which would release the instance's file lock while files are still being moved, or leave
 /// a server stopped halfway through a switch or restart.
-async fn run_to_completion<T: Send + 'static>(
+pub async fn run_to_completion<T: Send + 'static>(
     work: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, String> {
     tokio::spawn(work).await.unwrap_or_else(|e| Err(format!("Task failed: {}", e)))
@@ -315,7 +315,7 @@ pub async fn list_backups(
     if !exists {
         return Err(err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)));
     }
-    Ok(Json(backup::list_backups(&id)))
+    Ok(Json(state.cloud.mark_uploaded(&id, backup::list_backups(&id)).await))
 }
 
 pub async fn create_backup(
@@ -326,7 +326,7 @@ pub async fn create_backup(
     if !exists {
         return Err(err(StatusCode::NOT_FOUND, format!("Instance '{}' not found", id)));
     }
-    tokio::spawn(backup::trigger_backup(state, id));
+    tokio::spawn(backup::trigger_backup(state, id, false));
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -1936,6 +1936,9 @@ pub struct BackupConfigRequest {
     pub schedule: Option<String>,
     pub keep_count: usize,
     pub world_only: bool,
+    #[serde(default)]
+    pub cloud: bool,
+    pub cloud_keep: Option<usize>,
 }
 
 pub async fn update_backup_config(
@@ -1948,12 +1951,15 @@ pub async fn update_backup_config(
         schedule: req.schedule.filter(|s| !s.trim().is_empty()),
         keep_count: req.keep_count.max(1),
         world_only: req.world_only,
+        cloud: req.cloud,
+        cloud_keep: req.cloud_keep.unwrap_or(BackupConfig::default().cloud_keep).max(1),
     };
 
     update_config(&state, &id, |config| {
         config.backup = Some(new_cfg);
     })
     .await
+    .inspect(|_| state.cloud.wake.notify_one())
 }
 
 // ── Discord notification toggles ──────────────────────────────────────────────

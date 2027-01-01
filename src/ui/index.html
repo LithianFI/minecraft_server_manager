@@ -19,6 +19,7 @@
   <symbol id="i-players" viewBox="0 0 24 24"><path d="M9 11a4 4 0 100-8 4 4 0 000 8M2 21c0-5 3-7 7-7s7 2 7 7M16 3a4 4 0 010 8M18 14c3 1 4 3 4 7"/></symbol>
   <symbol id="i-content" viewBox="0 0 24 24"><path d="M12 2l9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10"/></symbol>
   <symbol id="i-backup"  viewBox="0 0 24 24"><path d="M4 4h16v5H4zM6 9v11h12V9M10 13h4"/></symbol>
+  <symbol id="i-cloud"   viewBox="0 0 24 24"><path d="M7 19a5 5 0 01-.6-9.96 6 6 0 0111.5 1.5A4.3 4.3 0 0117.5 19z"/></symbol>
   <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 4v6M9 14v6"/></symbol>
   <symbol id="i-more"    viewBox="0 0 24 24"><path d="M5 12v.01M12 12v.01M19 12v.01"/></symbol>
   <symbol id="i-dots"    viewBox="0 0 24 24"><path d="M12 5v.01M12 12v.01M12 19v.01"/></symbol>
@@ -47,6 +48,7 @@
     <span class="grow"></span>
     <button class="side-btn" onclick="openWhitelist()"><svg class="icon"><use href="#i-shield"/></svg>Whitelist and bans</button>
     <button class="side-btn" onclick="openDiscordNotifyModal()"><svg class="icon"><use href="#i-bell"/></svg>Discord</button>
+    <button class="side-btn" onclick="openCloudModal()"><svg class="icon"><use href="#i-cloud"/></svg>Cloud backups</button>
     <button class="side-btn hidden" id="btn-logout" onclick="logout()"><svg class="icon"><use href="#i-logout"/></svg>Log out</button>
   </aside>
 
@@ -345,6 +347,14 @@
                 <span class="prop-label">World files only<span class="prop-hint">Skip mods, configs and server files</span></span>
                 <input id="backup-world-only" type="checkbox">
               </label>
+              <label class="prop-row prop-row-check">
+                <span class="prop-label">Upload to Proton Drive<span class="prop-hint">Automatic backups, once MSM has checked that they work. Connect it under Cloud backups.</span></span>
+                <input id="backup-cloud" type="checkbox">
+              </label>
+              <label class="prop-row">
+                <span class="prop-label">Backups to keep in Proton Drive<span class="prop-hint">Older ones that MSM uploaded are deleted for good</span></span>
+                <input id="backup-cloud-keep" type="number" min="1" max="100" required>
+              </label>
             </div>
           </section>
 
@@ -503,6 +513,19 @@
         <button id="btn-from-backup-submit" type="submit" class="btn-primary">Create server</button>
       </div>
     </form>
+  </div>
+</div>
+
+<!-- ═══════════════════════════ CLOUD BACKUPS MODAL ═══ -->
+<div id="cloud-modal-backdrop" class="modal-backdrop hidden" onclick="if (event.target === event.currentTarget) closeCloudModal()">
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-header">
+      <h3>Cloud backups</h3>
+      <button class="btn-close" onclick="closeCloudModal()" aria-label="Close"><svg class="icon"><use href="#i-close"/></svg></button>
+    </div>
+    <div class="modal-body" id="cloud-body"></div>
+    <div id="cloud-error" class="error-msg hidden" role="alert"></div>
+    <div class="modal-footer" id="cloud-actions"></div>
   </div>
 </div>
 
