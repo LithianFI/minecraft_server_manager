@@ -44,6 +44,10 @@ pub async fn upload_backup(State(state): SharedState, Path((id, filename)): Path
     cloud::request_upload(&state, &id, &filename).await.map(|_| StatusCode::ACCEPTED).map_err(refuse)
 }
 
+pub async fn create_backup(State(state): SharedState, Path(id): Path<String>) -> ApiResult<StatusCode> {
+    cloud::start_backup(&state, id).await.map(|_| StatusCode::ACCEPTED).map_err(refuse)
+}
+
 pub async fn new_server(
     State(state): SharedState,
     Path((id, filename)): Path<(String, String)>,

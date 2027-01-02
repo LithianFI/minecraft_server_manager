@@ -1628,8 +1628,8 @@ function cloudViewHTML(cloud) {
   if (!cloud.is_installed) return ['<p class="settings-hint">This needs Proton\'s Drive CLI, gpg and pass on the machine. MSM\'s Docker image has them.</p>', '']
   if (!cloud.has_password) return ['<p class="settings-hint">Set a dashboard password first (see the README). The login gives access to your whole Proton Drive, so the dashboard mustn\'t be open to everyone.</p>', '']
   if (cloud.login.state === 'signed_in') {
-    return [`<p class="settings-hint">Connected to Proton Drive. Backups go to the folder <b>MSM backups</b>. Turn uploads on for each server in its settings, under Automation.</p>
-      <div class="rows">${cloud.servers.map(s => cloudServerHTML(s, cloud.uploading)).join('')}</div>`,
+    return [`<p class="settings-hint">Connected to Proton Drive. Backups go to the folder <b>MSM backups</b>. Turn automatic uploads on for each server in its settings, under Automation. <b>Back up now</b> works for any server, also one that isn\'t in use.</p>
+      <div class="rows">${cloud.servers.map(cloudServerHTML).join('')}</div>`,
       '<button class="btn-outline" onclick="disconnectCloud()">Disconnect</button>']
   }
   if (cloud.login.state === 'waiting') {
@@ -1645,8 +1645,10 @@ function cloudViewHTML(cloud) {
     '<button class="btn-primary" onclick="cloudAction(\'POST\', \'/api/cloud/login\')">Connect Proton Drive</button>']
 }
 
-function cloudServerHTML(server, uploading) {
-  const isUploading = uploading?.instance_id === server.instance_id
+const CLOUD_ACTIVITIES = { backing_up: 'Backing up…', queued: 'Waiting to upload…', uploading: 'Uploading…' }
+
+function cloudServerHTML(server) {
+  const activity = CLOUD_ACTIVITIES[server.activity]
   const newest = server.newest ? `Newest upload: ${fmtDate(server.newest.created_at)} · ${fmtSize(server.newest.size_bytes)}` : 'Nothing uploaded yet'
   return `<div class="row">
     <div class="row-main">
@@ -1654,7 +1656,8 @@ function cloudServerHTML(server, uploading) {
       <div class="row-sub">${esc(newest)}</div>
       ${server.error ? `<div class="row-sub warn">Last upload failed: ${esc(server.error)}</div>` : ''}
     </div>
-    <span class="tag ${isUploading || server.is_enabled ? 'tag-ok' : ''}">${isUploading ? 'Uploading…' : server.is_enabled ? 'On' : 'Off'}</span>
+    ${server.is_enabled ? '<span class="tag tag-ok">Automatic</span>' : ''}
+    <button class="btn-outline" ${activity ? 'disabled' : ''} onclick="cloudAction('POST', '/api/instances/${encodeURIComponent(server.instance_id)}/cloud-backup')">${activity ?? 'Back up now'}</button>
   </div>`
 }
 
@@ -1914,8 +1917,7 @@ function openBackupMenu(index, anchor) {
     { label: b.pinned ? 'Roll back…' : 'Restore…', onSelect: () => doRestore(b.filename),
       ...(isStopped(inst) ? {} : { isDisabled: true, hint: 'Stop the server first' }) },
     { label: 'Download', href: `/api/instances/${encodeURIComponent(detailId)}/backups/${encodeURIComponent(b.filename)}/download`, download: b.filename },
-    ...(_cloud?.login.state === 'signed_in' && !b.is_uploaded ? [{ label: 'Upload to Proton Drive', onSelect: () => doUploadBackup(b),
-      ...(b.health?.state === 'verified' ? {} : { isDisabled: true, hint: 'Only verified backups' }) }] : []),
+    ...(_cloud?.login.state === 'signed_in' && !b.is_uploaded ? [{ label: 'Upload to Proton Drive', onSelect: () => doUploadBackup(b) }] : []),
     ...(b.world_only ? [] : [{ label: 'Restore as new server…', onSelect: () => openFromBackupModal({ id: detailId, filename: b.filename }) }]),
     ...(others.length ? [{ label: 'Copy to another server…', onSelect: () => openCopyMenu(b, anchor, others) }] : []),
     { label: 'Delete…', onSelect: () => doDeleteBackup(b), isDanger: true },

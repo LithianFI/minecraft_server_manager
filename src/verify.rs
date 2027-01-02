@@ -163,7 +163,7 @@ pub fn uptime(inst: &InstanceState) -> Duration {
 }
 
 /// Reads the whole archive, which fails if any of it is damaged, and looks for what a server needs.
-fn check_archive(archive: &Path, world_only: bool) -> Result<(), String> {
+pub(crate) fn check_archive(archive: &Path, world_only: bool) -> Result<(), String> {
     let damaged = |e: std::io::Error| format!("the backup file is damaged ({})", e);
     let mut has_start_script = false;
     let mut has_world = false;

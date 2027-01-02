@@ -318,7 +318,9 @@ MSM can copy verified backups to Proton Drive with [Proton's own command-line to
 2. Open **Cloud backups**, choose **Connect Proton Drive** and sign in on Proton's page.
 3. In the server's **Settings → Automation → Backups**, turn on **Upload to Proton Drive**.
 
-Each automatic backup is uploaded to `MSM backups/<server>/` once it's verified. The newest 7 are kept unless you change that; older ones are deleted for good, but only if MSM uploaded them. You can also upload a verified backup from its menu. A failed upload is tried 3 times before you're warned.
+Each automatic backup is uploaded to `MSM backups/<server>/` once it's verified. The newest 7 are kept unless you change that; older ones are deleted for good, but only if MSM uploaded them. A failed upload is tried 3 times before you're warned.
+
+To copy a server that isn't in use, choose **Back up now** next to it in **Cloud backups**. It works with automatic uploads off too. You can also upload an existing backup from its menu. These don't have to be verified: MSM only checks that the file is complete and has a world, not that the server starts. They have their own limit of the same size, so they never replace automatic ones.
 
 To restore one, choose **Add server → Backup**. This works on a new MSM too, after connecting it.
 

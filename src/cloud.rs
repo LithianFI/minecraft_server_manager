@@ -1,6 +1,7 @@
-//! Copies verified backups to Proton Drive, in `MSM backups/<server>/`.
+//! Copies backups to Proton Drive, in `MSM backups/<server>/`: verified ones automatically, and any
+//! complete one when the user asks. A server that isn't in use can't get a verified backup.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -9,10 +10,11 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock};
 
 use crate::backup::{self, BackupInfo};
+use crate::config::BackupConfig;
 use crate::proton::{self, CliError, Node, ProtonCli};
 use crate::restore_new::{self, Upload};
 use crate::state::{AppState, InstanceInfo, WsEvent};
-use crate::verify::Health;
+use crate::verify::{self, Health};
 use crate::{auth, disk};
 
 const FOLDER: &str = "MSM backups";
@@ -29,6 +31,9 @@ pub struct Uploaded {
     pub size_bytes: u64,
     /// When the backup was made
     pub created_at: i64,
+    /// The user asked for it, so it may be unverified. Never counted together with automatic ones.
+    #[serde(default)]
+    pub is_requested: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
@@ -41,10 +46,21 @@ pub enum Login {
     SignedIn,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-pub struct Job {
-    pub instance_id: String,
-    pub filename: String,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct Job {
+    instance_id: String,
+    filename: String,
+    /// The user asked for it, rather than the backup settings
+    is_requested: bool,
+}
+
+/// What is being done for a server's cloud backup.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Activity {
+    BackingUp,
+    Queued,
+    Uploading,
 }
 
 struct Failure {
@@ -62,6 +78,8 @@ pub struct Cloud {
     /// Why the last login failed or ended
     login_error: RwLock<Option<String>>,
     uploading: RwLock<Option<Job>>,
+    /// Servers being backed up for an upload the user asked for
+    backing_up: Mutex<HashSet<String>>,
     /// Uploads the user asked for
     requested: Mutex<VecDeque<Job>>,
     failures: Mutex<HashMap<Job, Failure>>,
@@ -78,6 +96,7 @@ impl Cloud {
         Cloud {
             cli,
             in_use: Default::default(),
+            backing_up: Default::default(),
             login: RwLock::new(login),
             login_task: Default::default(),
             login_error: Default::default(),
@@ -231,7 +250,6 @@ pub struct Status {
     pub has_password: bool,
     pub login: Login,
     pub error: Option<String>,
-    pub uploading: Option<Job>,
     pub servers: Vec<ServerStatus>,
 }
 
@@ -241,6 +259,7 @@ pub struct ServerStatus {
     pub display_name: String,
     pub is_enabled: bool,
     pub newest: Option<Uploaded>,
+    pub activity: Option<Activity>,
     /// Why the newest upload hasn't worked
     pub error: Option<String>,
 }
@@ -251,12 +270,14 @@ pub async fn status(state: &AppState) -> Status {
     let errors: HashMap<String, String> = cloud.failures.lock().await.iter()
         .map(|(job, f)| (job.instance_id.clone(), f.error.clone()))
         .collect();
+    let activities = activities(cloud).await;
     let mut servers: Vec<ServerStatus> = state.instances.read().await.values()
         .map(|i| ServerStatus {
             instance_id: i.id.clone(),
             display_name: InstanceInfo::from(i).display_name,
             is_enabled: i.config.backup.as_ref().is_some_and(|b| b.cloud),
             newest: uploads.get(&i.id).and_then(|u| u.iter().max_by_key(|u| u.created_at)).cloned(),
+            activity: activities.get(&i.id).copied(),
             error: errors.get(&i.id).cloned(),
         })
         .collect();
@@ -266,28 +287,66 @@ pub async fn status(state: &AppState) -> Status {
         has_password: auth::has_password(state),
         login: cloud.login.read().await.clone(),
         error: cloud.login_error.read().await.clone(),
-        uploading: cloud.uploading.read().await.clone(),
         servers,
     }
 }
 
+async fn activities(cloud: &Cloud) -> HashMap<String, Activity> {
+    let mut found: HashMap<String, Activity> = HashMap::new();
+    found.extend(cloud.requested.lock().await.iter().map(|job| (job.instance_id.clone(), Activity::Queued)));
+    found.extend(cloud.uploading.read().await.iter().map(|job| (job.instance_id.clone(), Activity::Uploading)));
+    found.extend(cloud.backing_up.lock().await.iter().map(|id| (id.clone(), Activity::BackingUp)));
+    found
+}
+
 // ── Uploads ───────────────────────────────────────────────────────────────────
+
+/// Starts making a backup that is uploaded whether or not it can be verified.
+pub async fn start_backup(state: &Arc<AppState>, instance_id: String) -> Result<(), String> {
+    ensure_signed_in(state).await?;
+    if !state.instances.read().await.contains_key(&instance_id) {
+        return Err(format!("Instance '{}' not found", instance_id));
+    }
+    if !state.cloud.backing_up.lock().await.insert(instance_id.clone()) {
+        return Err("A cloud backup of this server is already being made.".to_string());
+    }
+    let _ = state.log_tx.send(WsEvent::CloudChanged);
+    tokio::spawn(back_up_and_upload(state.clone(), instance_id));
+    Ok(())
+}
+
+async fn back_up_and_upload(state: Arc<AppState>, instance_id: String) {
+    let made = backup::create_and_report(&state, &instance_id, false).await;
+    if let Some((info, _)) = &made
+        && let Err(e) = queue(&state, &instance_id, &info.filename).await
+    {
+        warn(&state, &instance_id, &format!("{} couldn't be uploaded to Proton Drive: {}", info.filename, e));
+    }
+    state.cloud.backing_up.lock().await.remove(&instance_id);
+    let _ = state.log_tx.send(WsEvent::CloudChanged);
+    // A running server is watched for a while, which the upload doesn't wait for
+    if let Some((info, run_id)) = made {
+        verify::check_backup(&state, &instance_id, &info, run_id, &verify::LIMITS).await;
+    }
+}
 
 /// Queues a backup the user picked.
 pub async fn request_upload(state: &AppState, instance_id: &str, filename: &str) -> Result<(), String> {
     ensure_signed_in(state).await?;
+    queue(state, instance_id, filename).await
+}
+
+async fn queue(state: &AppState, instance_id: &str, filename: &str) -> Result<(), String> {
     backup::backup_path(instance_id, filename)?;
-    let info = backup::list_backups(instance_id).into_iter().find(|b| b.filename == filename).ok_or("Backup not found")?;
-    if info.health != Some(Health::Verified) {
-        return Err("Only backups that are known to work can be uploaded.".to_string());
-    }
-    let job = Job { instance_id: instance_id.to_string(), filename: filename.to_string() };
+    let job = Job { instance_id: instance_id.to_string(), filename: filename.to_string(), is_requested: true };
     state.cloud.failures.lock().await.remove(&job);
     let mut requested = state.cloud.requested.lock().await;
     if !requested.contains(&job) {
         requested.push_back(job);
     }
+    drop(requested);
     state.cloud.wake.notify_one();
+    let _ = state.log_tx.send(WsEvent::CloudChanged);
     Ok(())
 }
 
@@ -315,15 +374,15 @@ async fn next_job(state: &AppState) -> Option<Job> {
     let failures = state.cloud.failures.lock().await;
     enabled.into_iter().find_map(|id| {
         let known = uploads.get(&id).map(Vec::as_slice).unwrap_or_default();
-        let job = Job { filename: due_backup(&backup::list_backups(&id), known)?, instance_id: id };
+        let job = Job { filename: due_backup(&backup::list_backups(&id), known)?, instance_id: id, is_requested: false };
         failures.get(&job).is_none_or(|f| RETRY_AFTER.get(f.attempts - 1).is_some_and(|wait| f.at.elapsed() >= *wait)).then_some(job)
     })
 }
 
-/// The newest verified scheduled backup, unless it or a newer one is in the cloud already.
+/// The newest verified scheduled backup, unless it or a newer automatic one is in the cloud already.
 fn due_backup(backups: &[BackupInfo], uploaded: &[Uploaded]) -> Option<String> {
     let newest = backups.iter().filter(|b| b.scheduled && b.health == Some(Health::Verified)).max_by_key(|b| b.created_at)?;
-    uploaded.iter().all(|u| u.created_at < newest.created_at).then(|| newest.filename.clone())
+    uploaded.iter().all(|u| u.filename != newest.filename && (u.is_requested || u.created_at < newest.created_at)).then(|| newest.filename.clone())
 }
 
 async fn run_job(state: &AppState, job: Job) {
@@ -339,7 +398,7 @@ async fn run_job(state: &AppState, job: Job) {
         }
         Err(CliError::SignedOut) => {
             set_login(state, Login::SignedOut, Some(CliError::SignedOut.to_string())).await;
-            warn(state, &job, "Proton Drive has signed MSM out, so backups aren't uploaded. Connect it again under Cloud backups.");
+            warn(state, &job.instance_id, "Proton Drive has signed MSM out, so backups aren't uploaded. Connect it again under Cloud backups.");
         }
         Err(CliError::Failed(error)) => note_failure(state, job, error).await,
     }
@@ -352,27 +411,36 @@ async fn note_failure(state: &AppState, job: Job, error: String) {
         let mut failures = state.cloud.failures.lock().await;
         let attempts = failures.get(&job).map_or(0, |f| f.attempts) + 1;
         // Only the newest backup is tried, so older failures no longer matter
-        failures.retain(|other, _| other.instance_id != job.instance_id);
+        failures.retain(|other, _| other.instance_id != job.instance_id || other.is_requested != job.is_requested);
         failures.insert(job.clone(), Failure { attempts, at: Instant::now(), error: error.clone() });
         attempts
     };
-    if attempts > RETRY_AFTER.len() {
-        warn(state, &job, &format!("{} couldn't be uploaded to Proton Drive: {}. The local backup is fine.", job.filename, error));
+    if job.is_requested {
+        // Not tried again: the user is there to do it
+        warn(state, &job.instance_id, &format!("{} couldn't be uploaded to Proton Drive: {}.", job.filename, error));
+    } else if attempts > RETRY_AFTER.len() {
+        warn(state, &job.instance_id, &format!("{} couldn't be uploaded to Proton Drive: {}. The local backup is fine.", job.filename, error));
     }
 }
 
-fn warn(state: &AppState, job: &Job, message: &str) {
-    let _ = state.log_tx.send(WsEvent::BackupWarning { instance_id: job.instance_id.clone(), message: message.to_string() });
+fn warn(state: &AppState, instance_id: &str, message: &str) {
+    let _ = state.log_tx.send(WsEvent::BackupWarning { instance_id: instance_id.to_string(), message: message.to_string() });
 }
 
 async fn upload(state: &AppState, job: &Job) -> Result<(), CliError> {
     let cloud = &state.cloud;
-    let _in_use = cloud.in_use.lock().await;
     let path = backup::backup_path(&job.instance_id, &job.filename).map_err(CliError::Failed)?;
     let info = backup::list_backups(&job.instance_id).into_iter()
         .find(|b| b.filename == job.filename)
         .ok_or_else(|| CliError::Failed("The backup was deleted".to_string()))?;
+    if info.health != Some(Health::Verified) {
+        let (archive, is_world_only) = (path.clone(), info.world_only == Some(true));
+        tokio::task::spawn_blocking(move || verify::check_archive(&archive, is_world_only)).await
+            .map_err(|e| CliError::Failed(e.to_string()))?
+            .map_err(CliError::Failed)?;
+    }
 
+    let _in_use = cloud.in_use.lock().await;
     let root = cloud.cli.ensure_folder(proton::ROOT, FOLDER).await?;
     let folder = cloud.cli.ensure_folder(&root, &job.instance_id).await?;
     cloud.cli.upload(&path, &folder).await?;
@@ -382,7 +450,7 @@ async fn upload(state: &AppState, job: &Job) -> Result<(), CliError> {
     if !is_complete {
         return Err(CliError::Failed("The uploaded file isn't complete".to_string()));
     }
-    let uploaded = Uploaded { filename: info.filename, size_bytes: info.size_bytes, created_at: info.created_at };
+    let uploaded = Uploaded { filename: info.filename, size_bytes: info.size_bytes, created_at: info.created_at, is_requested: job.is_requested };
     cloud.change_uploads(&job.instance_id, |list| {
         list.retain(|u| u.filename != uploaded.filename);
         list.push(uploaded);
@@ -395,17 +463,19 @@ async fn upload(state: &AppState, job: &Job) -> Result<(), CliError> {
     Ok(())
 }
 
-/// Deletes the uploads beyond the limit, and forgets ones the user has deleted.
+/// Deletes the uploads beyond the limit, and forgets ones the user has deleted. Requested and
+/// automatic ones have the limit each, so unverified backups never push out verified ones.
 async fn clean_up(state: &AppState, instance_id: &str, remote: &[Node]) -> Result<(), String> {
     let keep = state.instances.read().await.get(instance_id)
-        .and_then(|i| i.config.backup.as_ref().map(|b| b.cloud_keep))
+        .map(|i| i.config.backup.as_ref().map_or(BackupConfig::default().cloud_keep, |b| b.cloud_keep))
         .ok_or("the server was removed from MSM")?;
     let find = |filename: &str| remote.iter().find(|n| n.name() == Some(filename));
     let mut expired = Vec::new();
     state.cloud.change_uploads(instance_id, |list| {
         list.retain(|u| find(&u.filename).is_some());
         list.sort_by_key(|u| std::cmp::Reverse(u.created_at));
-        expired = list.iter().skip(keep.max(1)).map(|u| u.filename.clone()).collect();
+        let (requested, automatic): (Vec<_>, Vec<_>) = list.iter().partition(|u| u.is_requested);
+        expired = [requested, automatic].iter().flat_map(|group| group.iter().skip(keep.max(1))).map(|u| u.filename.clone()).collect();
     }).await?;
     for filename in expired {
         let Some(node) = find(&filename) else { continue };
@@ -453,6 +523,7 @@ fn as_backup(node: &Node) -> Option<Uploaded> {
         filename: filename.to_string(),
         size_bytes: node.size()?,
         created_at: backup::parse_backup_timestamp(filename)?,
+        is_requested: false,
     })
 }
 
@@ -534,7 +605,7 @@ esac
     async fn run_next(state: &AppState) -> bool {
         let uploads = state.cloud.uploads.lock().await.get("a").cloned().unwrap_or_default();
         let Some(filename) = due_backup(&backup::list_backups("a"), &uploads) else { return false };
-        run_job(state, Job { instance_id: "a".into(), filename }).await;
+        run_job(state, Job { instance_id: "a".into(), filename, is_requested: false }).await;
         true
     }
 
@@ -577,6 +648,59 @@ esac
         assert_eq!(*reloaded.login.read().await, Login::SignedIn);
     }
 
+    async fn run_requested(state: &AppState) {
+        let job = state.cloud.requested.lock().await.pop_front().unwrap();
+        run_job(state, job).await;
+    }
+
+    /// Gives the server the world and start script a working backup has
+    async fn make_startable(state: &AppState) {
+        let (server, _) = crate::instance::paths(state, "a").await.unwrap();
+        let level = fastnbt::to_bytes(&HashMap::from([("Data", 1)])).unwrap();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        std::io::Write::write_all(&mut gzip, &level).unwrap();
+        std::fs::create_dir_all(server.join("world")).unwrap();
+        std::fs::write(server.join("world/level.dat"), gzip.finish().unwrap()).unwrap();
+        std::fs::write(server.join("run.sh"), "").unwrap();
+    }
+
+    #[tokio::test]
+    async fn requested_backup_needs_no_run_and_never_replaces_automatic_ones() {
+        let (state, dir, _guard) = connected("request").await;
+        make_startable(&state).await;
+        let automatic = verified_backup(&state).await;
+        assert!(run_next(&state).await);
+
+        // The server isn't set up for backups, like one that's no longer in use
+        state.instances.write().await.get_mut("a").unwrap().config.backup = None;
+        let keep = BackupConfig::default().cloud_keep;
+        let mut requested = Vec::new();
+        for _ in 0..=keep {
+            back_up_and_upload(state.clone(), "a".into()).await;
+            assert_eq!(status(&state).await.servers[0].activity, Some(Activity::Queued));
+            requested.push(state.cloud.requested.lock().await[0].filename.clone());
+            run_requested(&state).await;
+        }
+        let health = backup::list_backups("a").into_iter().find(|b| b.filename == requested[keep]).unwrap().health;
+        assert!(matches!(health, Some(Health::Unverified { .. })));
+        assert_eq!(status(&state).await.servers[0].activity, None);
+        let expected: Vec<String> = std::iter::once(automatic).chain(requested.into_iter().skip(1)).collect();
+        assert_eq!(remote(&dir), expected);
+    }
+
+    #[tokio::test]
+    async fn requested_backup_that_cannot_work_is_refused_at_once() {
+        let (state, dir, _guard) = connected("useless").await;
+        let (info, _) = backup::create_regular(&state, "a", false).await.unwrap();
+        let mut events = state.log_tx.subscribe();
+        queue(&state, "a", &info.filename).await.unwrap();
+        run_requested(&state).await;
+        let is_warned = std::iter::from_fn(|| events.try_recv().ok())
+            .any(|e| matches!(e, WsEvent::BackupWarning { message, .. } if message.contains("no readable world")));
+        assert!(is_warned);
+        assert!(!dir.join("calls").exists(), "nothing was sent");
+    }
+
     #[tokio::test]
     async fn failures_are_retried_then_reported() {
         let (state, dir, _guard) = connected("fail").await;
@@ -614,8 +738,11 @@ esac
         let ok = || Some(Health::Verified);
         let backups = [make(4, true, Some(Health::Checking)), make(3, false, ok()), make(2, true, ok()), make(1, true, ok())];
         assert_eq!(due_backup(&backups, &[]).as_deref(), Some("2"));
-        let uploaded = |at: i64| [Uploaded { filename: at.to_string(), size_bytes: 1, created_at: at }];
+        let uploaded = |at: i64| [Uploaded { filename: at.to_string(), size_bytes: 1, created_at: at, is_requested: false }];
         assert!(due_backup(&backups, &uploaded(1)).is_some());
         assert!(due_backup(&backups, &uploaded(3)).is_none(), "a newer one is there");
+        let requested = |at: i64| uploaded(at).map(|u| Uploaded { is_requested: true, ..u });
+        assert!(due_backup(&backups, &requested(3)).is_some(), "a requested one may not work");
+        assert!(due_backup(&backups, &requested(2)).is_none(), "the same file");
     }
 }

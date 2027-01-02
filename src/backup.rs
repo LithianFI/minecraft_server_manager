@@ -172,17 +172,22 @@ pub async fn list_all_backups(state: &AppState) -> Vec<BackupGroup> {
 
 /// Makes a backup, then checks that it's a working server.
 pub async fn trigger_backup(state: Arc<AppState>, instance_id: String, scheduled: bool) {
-    match create_regular(&state, &instance_id, scheduled).await {
+    if let Some((info, run_id)) = create_and_report(&state, &instance_id, scheduled).await {
+        verify::check_backup(&state, &instance_id, &info, run_id, &verify::LIMITS).await;
+    }
+}
+
+/// Like [`create_regular`], but tells the user about a failure instead of returning it.
+pub async fn create_and_report(state: &AppState, instance_id: &str, scheduled: bool) -> Option<(BackupInfo, Option<u64>)> {
+    match create_regular(state, instance_id, scheduled).await {
         Ok((info, run_id)) => {
             tracing::info!("Backup created: {}/{}", instance_id, info.filename);
-            verify::check_backup(&state, &instance_id, &info, run_id, &verify::LIMITS).await;
+            Some((info, run_id))
         }
         Err(e) => {
             tracing::error!("Backup failed for '{}': {}", instance_id, e);
-            let _ = state.log_tx.send(WsEvent::BackupFailed {
-                instance_id,
-                error: e,
-            });
+            let _ = state.log_tx.send(WsEvent::BackupFailed { instance_id: instance_id.to_string(), error: e });
+            None
         }
     }
 }

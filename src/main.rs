@@ -170,6 +170,7 @@ async fn main() {
         .route("/api/cloud/backups", get(cloud_api::list_backups))
         .route("/api/cloud/backups/{id}/{filename}/new-server", post(cloud_api::new_server))
         .route("/api/instances/{id}/backups/{filename}/upload", post(cloud_api::upload_backup))
+        .route("/api/instances/{id}/cloud-backup", post(cloud_api::create_backup))
         .route("/api/backups", get(api::list_all_backups))
         .route("/api/backups/{id}/{filename}/new-server", post(api::new_server_from_backup))
         .route("/api/setup/restore-upload", post(api::new_server_from_upload))
